@@ -190,6 +190,21 @@ class TestVmsshEndToEnd(unittest.TestCase):
         self.assertIn("HostName 192.168.50.11", managed)
         self.assertIn("User ubuntu", managed)
         self.assertIn("Port 2222", managed)
+        if platform.system() != "Windows":
+            self.assertIn("ControlPath /tmp/vmssh-%C", managed)
+
+        # 3b. vmssh forget removes custom-port [ip]:port host key entries
+        kh = self.home / ".ssh" / "known_hosts_vmssh"
+        kh.write_text(
+            "[192.168.50.11]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey1\n"
+            "192.168.50.22 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey2\n",
+            encoding="utf-8",
+        )
+        fg_res = self._run("forget", "ub22")
+        self.assertEqual(fg_res.returncode, 0, fg_res.stderr)
+        kh_after = kh.read_text(encoding="utf-8")
+        self.assertNotIn("[192.168.50.11]:2222", kh_after)
+        self.assertIn("192.168.50.22", kh_after)
 
         # 4. bootstrap oneliner (Linux & Windows)
         lin_one = self._run("bootstrap", "ub22", "--mode", "oneliner")

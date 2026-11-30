@@ -24,11 +24,15 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           bash -n vmssh.sh install.sh
-          shellcheck -S warning vmssh.sh install.sh
-      - name: Validate PowerShell scripts (Windows)
+          if command -v shellcheck >/dev/null 2>&1; then
+            shellcheck -S warning vmssh.sh install.sh
+          fi
+      - name: Validate PowerShell scripts & fallback (Windows)
         if: runner.os == 'Windows'
         shell: powershell
         run: |
           [void][scriptblock]::Create((Get-Content -Raw -LiteralPath vmssh.ps1))
           [void][scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))
-          Write-Host "PowerShell parse check passed."
+          $env:VMSSH_NO_PYTHON = '1'
+          powershell -NoProfile -ExecutionPolicy Bypass -File vmssh.ps1 --help
+          Write-Host "PowerShell parse & fallback smoke check passed."

@@ -867,9 +867,9 @@ def sync_ssh_config(vms: Sequence[VMInfo], cfg: Dict[str, Any], quiet: bool = Fa
         lines.append("    ServerAliveInterval 30")
         lines.append("    ServerAliveCountMax 3")
         if use_cm:
-            cm_path = _format_ssh_path(str(ssh_dir() / "cm-vmssh-%r@%h:%p"))
+            # %C expands to a 40-char hash of %l%h%p%r, staying well under macOS's 104-byte Unix socket limit
             lines.append("    ControlMaster auto")
-            lines.append(f"    ControlPath {cm_path}")
+            lines.append("    ControlPath /tmp/vmssh-%C")
             lines.append("    ControlPersist 5m")
         lines.append("")
 
@@ -1668,12 +1668,28 @@ def cmd_forget(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         log_ok(f"Cleared {kh}")
         return 0
     vms = discover_vms(cfg, include_stopped=True, probe_ssh=False)
-    vm = resolve_single_vm(vms, args.target)
-    target_host = vm.ip if (vm and vm.ip) else args.target
+    matches = match_vms(vms, args.target)
+    vm = matches[0] if len(matches) == 1 else None
+
+    hosts_to_remove: List[str] = []
+    if vm and vm.ip:
+        hosts_to_remove.append(vm.ip)
+        if vm.port != 22:
+            hosts_to_remove.append(f"[{vm.ip}]:{vm.port}")
+        hosts_to_remove.append(vm.alias)
+        # Also close any cached ControlMaster socket on POSIX
+        if not IS_WINDOWS and shutil.which("ssh"):
+            cm_cmd = _build_ssh_base_cmd(vm, cfg)
+            cm_cmd[1:1] = ["-o", "ControlPath=/tmp/vmssh-%C", "-O", "exit"]
+            subprocess.run(cm_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        hosts_to_remove.append(args.target)
+
     keygen = shutil.which("ssh-keygen")
     if keygen:
-        subprocess.run([keygen, "-f", str(kh), "-R", str(target_host)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        log_ok(f"Removed cached host key for {target_host} from {kh}")
+        for h in hosts_to_remove:
+            subprocess.run([keygen, "-f", str(kh), "-R", str(h)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        log_ok(f"Removed cached host key for {', '.join(hosts_to_remove)} from {kh}")
         return 0
     log_warn("ssh-keygen not found; delete entry manually from " + str(kh))
     return 1

@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run Python unit & integration tests
+        run: python -m unittest discover -s tests -v
+      - name: Lint POSIX scripts (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: |
+          bash -n vmssh.sh install.sh
+          shellcheck -S warning vmssh.sh install.sh
+      - name: Validate PowerShell scripts (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          [void][scriptblock]::Create((Get-Content -Raw -LiteralPath vmssh.ps1))
+          [void][scriptblock]::Create((Get-Content -Raw -LiteralPath install.ps1))
+          Write-Host "PowerShell parse check passed."

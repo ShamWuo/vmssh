@@ -5071,7 +5071,9 @@ def _build_windows_nat_relay_ps(vm_ip: str, listen_port: int = 2222) -> str:
         f"netsh interface portproxy delete v4tov4 listenport={listen_port} listenaddress=0.0.0.0 2>$null; "
         f"netsh interface portproxy add v4tov4 listenport={listen_port} listenaddress=0.0.0.0 connectport=22 connectaddress={vm_ip}; "
         f"New-NetFirewallRule -DisplayName 'vmssh-relay-{listen_port}' -Direction Inbound -Protocol TCP -LocalPort {listen_port} -Action Allow -ErrorAction SilentlyContinue | Out-Null; "
-        f"$lan = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object {{ $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' -and $_.InterfaceAlias -notlike '*VMware*' -and $_.InterfaceAlias -notlike '*vEthernet*' }} | Select-Object -First 1 -ExpandProperty IPAddress); "
+        f"$ips = Get-NetIPAddress -AddressFamily IPv4 | Where-Object {{ $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' -and $_.InterfaceAlias -notlike '*VMware*' -and $_.InterfaceAlias -notlike '*vEthernet*' -and $_.InterfaceAlias -notlike '*VPN*' -and $_.InterfaceAlias -notlike '*Tailscale*' }}; "
+        f"$lan = ($ips | Where-Object {{ $_.IPAddress -like '192.168.*' }} | Select-Object -First 1 -ExpandProperty IPAddress); "
+        f"if (-not $lan) {{ $lan = ($ips | Select-Object -First 1 -ExpandProperty IPAddress) }}; "
         f"Write-Output \"VMSSH_RELAY: $lan:{listen_port}\""
     )
 

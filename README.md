@@ -41,6 +41,8 @@ If `vmssh` isn't recognized in your current terminal yet, copy-paste one of thes
 ---
 
 ## CyberPatriot / VMware Quick Start (1 Command)
+> **Full step-by-step CyberPatriot guide (same PC & Mac → Windows VMware NAT):** see **[CYBERPATRIOT.md](./CYBERPATRIOT.md)**
+
 CyberPatriot VMs are often unzipped into `Downloads`/`Desktop` and ship with SSH disabled. Run **one guided command** to find the VM, boot it if stopped, install/enable OpenSSH Server + firewall rules, and connect:
 
 ```bash

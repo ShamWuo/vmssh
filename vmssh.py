@@ -1610,7 +1610,7 @@ def discover_multipass_hosts(cfg: Dict[str, Any]) -> List[HostEntry]:
 
 
 def discover_utm_hosts(cfg: Dict[str, Any]) -> List[HostEntry]:
-    """Discover running UTM VMs on macOS via `utmctl`."""
+    """Discover running UTM VMs on macOS via `utmctl` (without launching UTM.app if closed)."""
     if not IS_MACOS:
         return []
     utm = shutil.which("utmctl") or (
@@ -1619,6 +1619,14 @@ def discover_utm_hosts(cfg: Dict[str, Any]) -> List[HostEntry]:
         else None
     )
     if not utm:
+        return []
+    # `utmctl list` launches UTM.app via XPC/AppleEvents if it isn't running yet.
+    # Only query `utmctl` when UTM is already running.
+    try:
+        pg = subprocess.run(["pgrep", "-x", "UTM"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
+        if pg.returncode != 0:
+            return []
+    except Exception:
         return []
     try:
         res = subprocess.run(

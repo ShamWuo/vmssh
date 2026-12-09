@@ -4885,13 +4885,83 @@ def cmd_power(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     return 0
 
 
+def _append_path_to_rc(rc_path: Path, bin_dir: str, line: str) -> bool:
+    existing = rc_path.read_text(encoding="utf-8", errors="replace") if rc_path.is_file() else ""
+    default_local_bin = str(home_dir() / ".local" / "bin")
+    if bin_dir in existing or (bin_dir == default_local_bin and ".local/bin" in existing):
+        return False
+    rc_path.parent.mkdir(parents=True, exist_ok=True)
+    with rc_path.open("a", encoding="utf-8") as fh:
+        if existing and not existing.endswith("\n"):
+            fh.write("\n")
+        fh.write(f"\n# Added by vmssh\n{line}\n")
+    return True
+
+
+def cmd_path(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    del cfg
+    if IS_WINDOWS:
+        default_dir = str(Path(os.environ.get("LOCALAPPDATA", str(home_dir() / "AppData" / "Local"))) / "vmssh")
+        bin_dir = str(Path(args.bin_dir or default_dir).expanduser())
+        try:
+            import winreg  # type: ignore
+
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment", 0, winreg.KEY_READ | winreg.KEY_WRITE) as k:
+                try:
+                    cur_path, val_type = winreg.QueryValueEx(k, "Path")
+                except FileNotFoundError:
+                    cur_path, val_type = "", winreg.REG_EXPAND_SZ
+                entries = [e for e in str(cur_path).split(";") if e.strip()]
+                if any(os.path.normcase(e) == os.path.normcase(bin_dir) for e in entries):
+                    log_ok(f"{bin_dir} is already on User PATH.")
+                    return 0
+                new_path = ";".join(entries + [bin_dir])
+                winreg.SetValueEx(k, "Path", 0, val_type or winreg.REG_EXPAND_SZ, new_path)
+            log_ok(f"Added {bin_dir} to Windows User PATH. Restart open terminals to pick it up.")
+            return 0
+        except Exception as exc:
+            log_fail(f"Failed to update Windows User PATH: {exc}")
+            return 1
+
+    home = home_dir()
+    default_dir = str(home / ".local" / "bin")
+    bin_dir = str(Path(args.bin_dir or default_dir).expanduser())
+    export_line = 'export PATH="$HOME/.local/bin:$PATH"' if bin_dir == default_dir else f'export PATH="{bin_dir}:$PATH"'
+    shell_name = Path(os.environ.get("SHELL", "")).name
+
+    targets: List[Tuple[Path, str]] = []
+    if (home / ".zshrc").is_file() or shell_name == "zsh" or IS_MACOS:
+        targets.append((home / ".zshrc", export_line))
+    if (home / ".bashrc").is_file() or shell_name == "bash":
+        targets.append((home / ".bashrc", export_line))
+    if (home / ".bash_profile").is_file():
+        targets.append((home / ".bash_profile", export_line))
+    fish_rc = home / ".config" / "fish" / "config.fish"
+    if fish_rc.is_file() or shell_name == "fish":
+        targets.append((fish_rc, f'fish_add_path -m "{bin_dir}"'))
+    if not targets:
+        targets.append((home / ".profile", export_line))
+
+    updated: List[Path] = []
+    for rc_path, line in targets:
+        if _append_path_to_rc(rc_path, bin_dir, line):
+            updated.append(rc_path)
+
+    if updated:
+        log_ok(f"Added {bin_dir} to PATH in: {', '.join(str(p) for p in updated)}")
+        log_info(f"Restart your terminal or run: source {updated[0]}")
+    else:
+        log_ok(f"{bin_dir} is already configured in your shell rc file(s).")
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # CLI Argument Parser & Entrypoint
 # ---------------------------------------------------------------------------
 
 
 KNOWN_SUBCOMMANDS = {
-    "init", "ls", "list", "sync", "discover", "ssh", "connect",
+    "init", "path", "ls", "list", "sync", "discover", "ssh", "connect",
     "add", "rm", "remove", "show", "tag",
     "fix", "debug", "doctor",
     "tunnel", "tun", "t", "_tunnel-worker",
@@ -5096,6 +5166,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--nogui", action="store_true", help="Start headless (nogui)")
     sp.add_argument("--hard", action="store_true", help="Force hard stop/reset")
 
+    # path
+    sp = sub.add_parser("path", help="Add vmssh install directory to your shell rc / User PATH")
+    sp.add_argument("--bin-dir", help="Custom bin directory (default: ~/.local/bin or %%LOCALAPPDATA%%\\vmssh)")
+
     return p
 
 
@@ -5157,6 +5231,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if sub == "init":
             return cmd_init(args, cfg)
+        if sub == "path":
+            return cmd_path(args, cfg)
         if sub in ("ls", "list"):
             return cmd_list(args, cfg)
         if sub in ("sync", "discover"):

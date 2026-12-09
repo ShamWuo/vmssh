@@ -24,7 +24,7 @@ curl -fsSL https://raw.githubusercontent.com/ShamWuo/vmssh/main/install.sh | bas
 irm https://raw.githubusercontent.com/ShamWuo/vmssh/main/install.ps1 | iex
 ```
 
-Requires only Python 3.8+ (standard library only — zero `pip` packages; Windows also includes a built-in pure PowerShell 5.1 fallback). Re-run anytime to update, or pass `--uninstall` to remove.
+Requires only Python 3.8+ (standard library only — zero `pip` packages; Windows also includes a built-in pure PowerShell 5.1 fallback). Both installers automatically add `vmssh` to your `PATH` (your shell rc file on macOS/Linux, or User `PATH` on Windows). If you ever need to re-add it manually, run `vmssh path` (or `~/.local/bin/vmssh path`). Re-run anytime to update, or pass `--uninstall` to remove.
 
 ---
 
@@ -185,6 +185,7 @@ vmssh sync --tailscale
 | `vmssh push` / `vmssh pull` | Parallel upload / download via `scp` across any host or `@tag` group |
 | `vmssh sync` / `discover` | Auto-discover VMware, Docker, VirtualBox, Multipass, UTM, Tailscale & sync SSH config |
 | `vmssh alias` / `bootstrap` / `power` | Pin VMware aliases, bootstrap SSH on fresh VMs, and control VM power/snapshots |
+| `vmssh path` | Add `vmssh`'s install directory to your shell rc (`~/.zshrc`, `~/.bashrc`, etc.) or Windows User `PATH` |
 
 ---
 

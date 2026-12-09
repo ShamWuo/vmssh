@@ -3909,10 +3909,30 @@ PUBKEY="$(printf %s "{pub_b64}" | base64 -d)"
 touch "$HOME/.ssh/authorized_keys"
 chmod 600 "$HOME/.ssh/authorized_keys"
 grep -qxF "$PUBKEY" "$HOME/.ssh/authorized_keys" || printf '%s\\n' "$PUBKEY" >> "$HOME/.ssh/authorized_keys"
+CONN_USER="$(whoami)"
+if [ "$(id -u)" -eq 0 ]; then
+  ALT_USER="${{SUDO_USER:-}}"
+  if [ -z "$ALT_USER" ] || [ "$ALT_USER" = "root" ]; then
+    ALT_USER="$(awk -F: '$3 >= 1000 && $3 < 65000 && $7 !~ /(nologin|false)$/ {{print $1; exit}}' /etc/passwd 2>/dev/null || true)"
+  fi
+  if [ -n "$ALT_USER" ] && [ "$ALT_USER" != "root" ]; then
+    ALT_HOME="$(eval echo "~$ALT_USER" 2>/dev/null || echo "/home/$ALT_USER")"
+    if [ -d "$ALT_HOME" ]; then
+      mkdir -p "$ALT_HOME/.ssh"
+      touch "$ALT_HOME/.ssh/authorized_keys"
+      grep -qxF "$PUBKEY" "$ALT_HOME/.ssh/authorized_keys" || printf '%s\\n' "$PUBKEY" >> "$ALT_HOME/.ssh/authorized_keys"
+      chown -R "$ALT_USER:$ALT_USER" "$ALT_HOME/.ssh" 2>/dev/null || true
+      chmod 700 "$ALT_HOME/.ssh" && chmod 600 "$ALT_HOME/.ssh/authorized_keys"
+      if grep -Eq '^[[:space:]]*PermitRootLogin[[:space:]]+no' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null; then
+        CONN_USER="$ALT_USER"
+      fi
+    fi
+  fi
+fi
 GUEST_IP="$(hostname -I 2>/dev/null | awk '{{print $1}}')"
 [ -n "$GUEST_IP" ] || GUEST_IP="$(ip -4 addr show scope global 2>/dev/null | awk '/inet /{{sub(/\\/.*/, "", $2); print $2; exit}}')"
 echo "VMSSH_BOOTSTRAP_OK"
-[ -n "$GUEST_IP" ] && echo "VMSSH_CONNECT: $(whoami)@$GUEST_IP" || true
+[ -n "$GUEST_IP" ] && echo "VMSSH_CONNECT: $CONN_USER@$GUEST_IP" || true
 """
 
 
@@ -4089,7 +4109,10 @@ def cmd_add(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     out = write_managed_hosts_conf(cfg)
     tgt_disp = f"{user + '@' if user else ''}{hostname}" + (f":{port}" if int(port) != 22 else "")
     log_ok(f"Saved host '{alias}' ({tgt_disp}) -> {out}")
-    log_info(f"Connect anytime with: `ssh {alias}` or `vmssh {alias}`")
+    if alias in KNOWN_SUBCOMMANDS:
+        log_warn(f"'{alias}' is also a vmssh subcommand — connect with `ssh {alias}` or `vmssh ssh {alias}`.")
+    else:
+        log_info(f"Connect anytime with: `ssh {alias}` or `vmssh {alias}`")
     return 0
 
 
@@ -5033,11 +5056,91 @@ def cmd_path(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
 
 def _open_ssh_session(host: HostEntry, cfg: Dict[str, Any]) -> int:
     cmd = _build_ssh_cmd_for_host(host, cfg, user_override=host.user or None)
+    # Prevent indefinite hang when a VM IP is unreachable or behind another machine's NAT
+    if not any("ConnectTimeout=" in tok for tok in cmd):
+        cmd[1:1] = ["-o", "ConnectTimeout=8"]
     log_info(f"Connecting to {c_bold(host.alias)} ({host.user + '@' if host.user else ''}{host.hostname}:{host.port}) ...")
     rc = subprocess.call(cmd)
     if rc == 255:
         log_warn(f"SSH connection failed (exit 255). Diagnose & auto-fix with: vmssh fix {host.alias}")
     return rc
+
+
+def _build_windows_nat_relay_ps(vm_ip: str, listen_port: int = 2222) -> str:
+    return (
+        f"netsh interface portproxy delete v4tov4 listenport={listen_port} listenaddress=0.0.0.0 2>$null; "
+        f"netsh interface portproxy add v4tov4 listenport={listen_port} listenaddress=0.0.0.0 connectport=22 connectaddress={vm_ip}; "
+        f"New-NetFirewallRule -DisplayName 'vmssh-relay-{listen_port}' -Direction Inbound -Protocol TCP -LocalPort {listen_port} -Action Allow -ErrorAction SilentlyContinue | Out-Null; "
+        f"$lan = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object {{ $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' -and $_.InterfaceAlias -notlike '*VMware*' -and $_.InterfaceAlias -notlike '*vEthernet*' }} | Select-Object -First 1 -ExpandProperty IPAddress); "
+        f"Write-Output \"VMSSH_RELAY: $lan:{listen_port}\""
+    )
+
+
+def _print_windows_nat_relay(vm_ip: str, listen_port: int = 2222) -> str:
+    cmd = _build_windows_nat_relay_ps(vm_ip, listen_port=listen_port)
+    copied = copy_to_clipboard(cmd)
+    log_warn(f"Cannot reach {vm_ip}:22 directly — it's likely a private VMware NAT IP on another PC.")
+    log_info("Run this 1-line command in Admin PowerShell on the Windows PC running VMware (no Bridged mode needed!):")
+    print()
+    print(cmd)
+    print()
+    if copied:
+        log_info("Copied to your clipboard! It forwards port 2222 -> the VM and prints `VMSSH_RELAY: <windows-ip>:2222`.")
+    return cmd
+
+
+def _save_and_connect_cpat_target(
+    raw_conn: str,
+    key_path: Path,
+    cfg: Dict[str, Any],
+    default_alias: str = "cpat1",
+    no_connect: bool = False,
+    relay_port: int = 2222,
+) -> int:
+    user, host_ip, port = parse_target_spec(raw_conn)
+    port = port or 22
+    if not host_ip:
+        log_fail("A valid IP or user@ip is required.")
+        return 1
+
+    # Fast 2-second reachability check before saving/connecting so SSH never hangs silently
+    ok, lat, _, _ = probe_ssh_endpoint(host_ip, port, timeout=2.0, grab_banner=False)
+    if not ok:
+        _print_windows_nat_relay(host_ip, listen_port=relay_port)
+        relayed = input(
+            f"Enter the printed `<windows-ip>:{relay_port}` (or press Enter to save `{raw_conn}` anyway): "
+        ).strip()
+        if relayed:
+            r_user, r_host, r_port = parse_target_spec(relayed)
+            if r_host:
+                host_ip = r_host
+                port = r_port or relay_port
+                if r_user:
+                    user = r_user
+                ok, lat, _, _ = probe_ssh_endpoint(host_ip, port, timeout=2.5, grab_banner=False)
+                if ok:
+                    log_ok(f"Reachable via relay: {host_ip}:{port} ({lat:.1f}ms)")
+                else:
+                    log_warn(f"Still could not reach {host_ip}:{port} — double-check Windows Firewall or IP.")
+
+    alias_name = input(f"Short alias to save as [{default_alias}]: ").strip() or default_alias
+    if alias_name in KNOWN_SUBCOMMANDS:
+        log_warn(f"'{alias_name}' is a vmssh subcommand — using '{default_alias}' instead so `vmssh {default_alias}` works.")
+        alias_name = default_alias
+
+    target_spec = f"{user + '@' if user else ''}{host_ip}" + (f":{port}" if port != 22 else "")
+    add_ns = argparse.Namespace(
+        alias=alias_name, target=target_spec, user=None, port=None,
+        identity_file=str(key_path), proxy_jump=None, tags="cyberpatriot",
+        identities_only=True, legacy=False,
+    )
+    cmd_add(add_ns, cfg)
+    if no_connect:
+        return 0
+    return _open_ssh_session(
+        HostEntry(alias=alias_name, ip=host_ip, user=user or "", port=port, identity_file=str(key_path)),
+        cfg,
+    )
 
 
 def _is_cyberpatriot_vm(vm: HostEntry) -> bool:
@@ -5067,6 +5170,11 @@ def cmd_cyberpatriot(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     ensure_ssh_config_include()
     pubkey = Path(f"{key_path}.pub").read_text(encoding="utf-8").strip()
 
+    # Fast-path: print Windows VMware NAT relay command for a VM IP
+    if getattr(args, "relay", None):
+        _print_windows_nat_relay(args.relay.strip(), listen_port=getattr(args, "relay_port", 2222) or 2222)
+        return 0
+
     # Fast-path: standalone guest one-liner (works even without vmrun or a found .vmx)
     if args.oneliner:
         if args.windows:
@@ -5077,7 +5185,7 @@ def cmd_cyberpatriot(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             choice = input("Guest OS inside CyberPatriot VM — [1] Linux (Ubuntu/Debian/Mint) or [2] Windows [1]: ").strip()
             is_win = choice == "2" or choice.lower().startswith("w")
         _print_cyberpatriot_oneliner(pubkey, is_windows=is_win)
-        log_info("Once it prints `VMSSH_CONNECT: user@ip`, connect with: `vmssh add cp <user@ip> && vmssh cp`")
+        log_info("Once it prints `VMSSH_CONNECT: user@ip`, connect with: `vmssh add cpat1 <user@ip> && vmssh cpat1`")
         return 0
 
     # Save any --scan directory to config so future sync/ls commands find it automatically
@@ -5158,36 +5266,19 @@ def cmd_cyberpatriot(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             raw_target = input("Enter user@ip (e.g. cyberpatriot@192.168.100.128): ").strip()
             if not raw_target:
                 return 1
-            alias_name = input("Short alias to save as [cp]: ").strip() or "cp"
-            add_ns = argparse.Namespace(
-                alias=alias_name, target=raw_target, user=None, port=None,
-                identity_file=str(key_path), proxy_jump=None, tags="cyberpatriot",
-                identities_only=True, legacy=False,
+            return _save_and_connect_cpat_target(
+                raw_target, key_path, cfg, default_alias="cpat1",
+                no_connect=args.no_connect, relay_port=getattr(args, "relay_port", 2222) or 2222,
             )
-            cmd_add(add_ns, cfg)
-            if not args.no_connect:
-                return _open_ssh_session(
-                    HostEntry(alias=alias_name, ip=raw_target.split("@")[-1], user=raw_target.split("@")[0] if "@" in raw_target else "", identity_file=str(key_path)),
-                    cfg,
-                )
-            return 0
         # Default: choice == "2"
         os_choice = input("Guest OS — [1] Linux or [2] Windows [1]: ").strip()
         _print_cyberpatriot_oneliner(pubkey, is_windows=(os_choice == "2" or os_choice.lower().startswith("w")))
         raw_conn = input("After pasting in the VM, enter the printed `user@ip` (or press Enter to finish): ").strip()
         if raw_conn:
-            alias_name = input("Short alias to save as [cp]: ").strip() or "cp"
-            add_ns = argparse.Namespace(
-                alias=alias_name, target=raw_conn, user=None, port=None,
-                identity_file=str(key_path), proxy_jump=None, tags="cyberpatriot",
-                identities_only=True, legacy=False,
+            return _save_and_connect_cpat_target(
+                raw_conn, key_path, cfg, default_alias="cpat1",
+                no_connect=args.no_connect, relay_port=getattr(args, "relay_port", 2222) or 2222,
             )
-            cmd_add(add_ns, cfg)
-            if not args.no_connect:
-                hosts = discover_all_hosts(cfg, include_stopped=False, probe_ssh=False)
-                h = resolve_single_host(hosts, alias_name, cfg=cfg, allow_adhoc=True)
-                if h:
-                    return _open_ssh_session(h, cfg)
         return 0
 
     # Select VM
@@ -5316,6 +5407,23 @@ def cmd_cyberpatriot(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
 
         # Re-probe SSH
         vm.ssh_open, vm.latency_ms, _, _ = probe_ssh_endpoint(vm.ip, vm.port, timeout=2.0, grab_banner=False)
+        if not vm.ssh_open and vm.ip:
+            r_port = getattr(args, "relay_port", 2222) or 2222
+            _print_windows_nat_relay(vm.ip, listen_port=r_port)
+            relayed = input(
+                f"If VMware is on another Windows PC, enter the printed `<windows-ip>:{r_port}` (or press Enter to continue): "
+            ).strip()
+            if relayed:
+                r_user, r_host, parsed_p = parse_target_spec(relayed)
+                if r_host:
+                    vm.ip = r_host
+                    vm.ip_source = "static"
+                    vm.port = parsed_p or r_port
+                    if r_user:
+                        vm.user = r_user
+                    vm.ssh_open, vm.latency_ms, _, _ = probe_ssh_endpoint(vm.ip, vm.port, timeout=2.5, grab_banner=False)
+                    if vm.ssh_open:
+                        log_ok(f"Reachable via relay: {vm.ip}:{vm.port} ({vm.latency_ms:.1f}ms)")
 
     # Step 4: Ensure username is set & saved, sync SSH config, and connect!
     if args.user:
@@ -5558,6 +5666,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("target", nargs="?", help="Optional VM alias, partial name, .vmx path, or folder")
     sp.add_argument("--scan", help="Extra folder to scan for CyberPatriot .vmx files (saved for future runs)")
     sp.add_argument("--oneliner", action="store_true", help="Print & copy a guest SSH setup one-liner immediately")
+    sp.add_argument("--relay", metavar="VM_IP", help="Print a 1-line Windows Admin PowerShell NAT port-forward command for a VM IP")
+    sp.add_argument("--relay-port", type=int, default=2222, help="Host port for --relay forwarding (default: 2222)")
     sp.add_argument("--linux", action="store_true", help="Force Linux guest one-liner / bootstrap")
     sp.add_argument("--windows", action="store_true", help="Force Windows guest one-liner / bootstrap")
     sp.add_argument("-u", "--user", help="Guest SSH username (default: cyberpatriot / Administrator)")

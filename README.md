@@ -57,6 +57,10 @@ vmssh cpat "C:\Users\You\Downloads\Ubuntu22_CP17\Ubuntu22.vmx"
 # Generates & copies a 1-line command to paste inside the VM (installs SSH + prints user@ip)
 vmssh cpat --oneliner --linux
 vmssh cpat --oneliner --windows
+
+# Connecting from another computer (e.g. Mac -> Windows PC running VMware NAT):
+# Generates a 1-line Windows Admin PowerShell port-forward command (works on Wi-Fi, no Bridged mode needed!)
+vmssh cpat --relay 192.168.26.139
 ```
 
 `vmssh cpat` (also `vmssh cyberpatriot`) automatically scans VMware's recent VMs list (`preferences.ini`), `Desktop`, `Downloads`, `Documents\Virtual Machines`, `C:\CyberPatriot`, and `~/CyberPatriot`, and auto-falls back between VMware Workstation Pro (`-T ws`) and Player (`-T player`).

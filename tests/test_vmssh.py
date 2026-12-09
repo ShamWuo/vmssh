@@ -516,6 +516,18 @@ class TestVmsshEndToEnd(unittest.TestCase):
         self.assertEqual(r_win.returncode, 0, r_win.stderr)
         self.assertIn("EncodedCommand", r_win.stdout)
 
+        # Verify `vmssh cpat --relay <ip>` generates Windows netsh portproxy + firewall command
+        r_rel = self._run("cpat", "--relay", "192.168.26.139")
+        self.assertEqual(r_rel.returncode, 0, r_rel.stderr)
+        self.assertIn("netsh interface portproxy", r_rel.stdout)
+        self.assertIn("192.168.26.139", r_rel.stdout)
+        self.assertIn("VMSSH_RELAY", r_rel.stdout)
+
+        # Verify `vmssh add cp ...` warns about subcommand collision instead of suggesting `vmssh cp`
+        r_col = self._run("add", "cp", "root@10.0.0.5")
+        self.assertEqual(r_col.returncode, 0, r_col.stderr)
+        self.assertIn("vmssh ssh cp", r_col.stdout + r_col.stderr)
+
         # Verify `discover_inventory_vmx` finds the nested Downloads CyberPatriot VM
         orig_home = os.environ.get("VMSSH_HOME")
         os.environ["VMSSH_HOME"] = str(self.home)

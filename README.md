@@ -24,7 +24,19 @@ curl -fsSL https://raw.githubusercontent.com/ShamWuo/vmssh/main/install.sh | bas
 irm https://raw.githubusercontent.com/ShamWuo/vmssh/main/install.ps1 | iex
 ```
 
-Requires only Python 3.8+ (standard library only — zero `pip` packages; Windows also includes a built-in pure PowerShell 5.1 fallback). Both installers automatically add `vmssh` to your `PATH` (your shell rc file on macOS/Linux, or User `PATH` on Windows). If you ever need to re-add it manually, run `vmssh path` (or `~/.local/bin/vmssh path`). Re-run anytime to update, or pass `--uninstall` to remove.
+Requires only Python 3.8+ (standard library only — zero `pip` packages; Windows also includes a built-in pure PowerShell 5.1 fallback). Both installers automatically add `vmssh` to your `PATH` (your shell rc file on macOS/Linux, or User `PATH` on Windows). Re-run anytime to update, or pass `--uninstall` to remove.
+
+If `vmssh` isn't recognized in your current terminal yet, copy-paste one of these:
+
+```bash
+# macOS / Linux
+~/.local/bin/vmssh path && export PATH="$HOME/.local/bin:$PATH"
+```
+
+```powershell
+# Windows (PowerShell)
+& "$env:LOCALAPPDATA\vmssh\vmssh.cmd" path; $env:Path += ";$env:LOCALAPPDATA\vmssh"
+```
 
 ---
 

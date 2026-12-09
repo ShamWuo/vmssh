@@ -1,12 +1,14 @@
-# `vmssh` — Effortless SSH for Local VMware VMs
+# `vmssh` — The Practical SSH Toolkit & Auto-Fixer
 
-Auto-discover local VMware VMs, sync `~/.ssh/config` aliases, connect with an interactive picker, bootstrap SSH on fresh Linux/Windows VMs in one command, and run parallel commands or file transfers across your VMs — with **zero third-party dependencies**.
+A single-file, **zero-dependency** SSH CLI for macOS, Linux, and Windows that fixes the everyday SSH annoyances everyone actually runs into:
 
-Works across:
-- **macOS** — VMware Fusion & VMware Workstation
-- **Windows** — VMware Workstation & VMware Player (Python 3 engine + built-in pure PowerShell 5.1 fallback)
-- **Linux** — VMware Workstation & VMware Player
-- **Guest VMs** — Linux (Ubuntu, Linux Mint, Debian, Fedora, Arch) & Windows (Windows 10/11, Server with OpenSSH Server)
+- **Diagnose & auto-fix broken SSH (`vmssh fix <host> --fix`)** — Runs DNS, TCP/banner, `ssh -G`, and `ssh -vvv` trace analysis to tell you in plain English *why* SSH failed (`Permission denied`, `REMOTE HOST IDENTIFICATION HAS CHANGED`, `Too many authentication failures`, `Bad permissions`, OpenSSH 8.8+ legacy `ssh-rsa` / KEX mismatches, `ProxyJump` failures, `fail2ban` resets) and repairs safe local issues automatically.
+- **Unified host manager & fuzzy picker (`vmssh`, `vmssh add/rm/show/tag/ls`)** — Reads your existing `~/.ssh/config` (with recursive `Include` support), lets you cleanly add/tag/manage hosts in `~/.ssh/config.d/vmssh-hosts.conf` without touching hand-written config, and opens an interactive picker (`fzf` or built-in) with live latency and reachability.
+- **Managed port forwarding & tunnels (`vmssh tunnel`)** — Human-friendly local, remote, and SOCKS5 tunnels (`vmssh tunnel prod-db 15432:5432 -d`) with local port-conflict checks, PID/status tracking, logs, and a background auto-reconnect watchdog.
+- **Cross-platform key management & `copy-id` (`vmssh copy-id`, `vmssh key`)** — Native `ssh-copy-id` replacement that works on **Windows**, macOS, and Linux (including Windows OpenSSH Server `administrators_authorized_keys` + `icacls`), plus key listing, Ed25519 generation, and security/permission audits.
+- **Resilient sessions (`vmssh <host> --reconnect --tmux`)** — Automatic reconnect on Wi-Fi drops / laptop sleep, optional remote `tmux` auto-attach, and one-command global keepalive/multiplexing defaults (`vmssh fix --defaults`).
+- **Multi-host fleet ops (`vmssh exec`, `vmssh push`, `vmssh pull`)** — Parallel command execution and file transfers across individual hosts, comma-separated lists, `@tag` groups, or `all`.
+- **Optional local VM & container auto-discovery (`vmssh sync` / `vmssh discover`)** — Automatically discovers IPs and syncs aliases for **VMware Fusion/Workstation/Player** (3-tier `vmrun` + DHCP + ARP + power/snapshots/bootstrap), **Docker** (containers exposing port 22), **VirtualBox**, **Multipass**, **UTM**, and **Tailscale** — silently skipped if not installed.
 
 ---
 
@@ -22,92 +24,181 @@ curl -fsSL https://raw.githubusercontent.com/ShamWuo/vmssh/main/install.sh | bas
 irm https://raw.githubusercontent.com/ShamWuo/vmssh/main/install.ps1 | iex
 ```
 
-What the installer does automatically:
-1. Installs `vmssh` onto your `PATH` (`~/.local/bin/vmssh` on macOS/Linux, `%LOCALAPPDATA%\vmssh\vmssh.cmd` on Windows).
-2. Generates a dedicated Ed25519 keypair at `~/.ssh/vmssh_ed25519` (never touches existing keys).
-3. Backs up `~/.ssh/config` and prepends `Include config.d/*.conf` so native `ssh`, `scp`, `rsync`, and VS Code Remote-SSH pick up every VM alias automatically.
-4. Auto-detects `vmrun`, discovers running VMs, resolves their IPs, and syncs `~/.ssh/config.d/vmssh.conf`.
-
-*(Re-run the same one-liner anytime to update `vmssh`, or pass `--uninstall` to remove it.)*
+Requires only Python 3.8+ (standard library only — zero `pip` packages; Windows also includes a built-in pure PowerShell 5.1 fallback). Re-run anytime to update, or pass `--uninstall` to remove.
 
 ---
 
-## Commands
+## Real-World SSH Problems It Solves
 
-| Command | What it does |
-| --- | --- |
-| `vmssh` | Auto-discovers running VMs, syncs aliases, and opens an interactive picker (`fzf` if installed, otherwise numbered menu) |
-| `vmssh ls` / `vmssh ls --all` | Lists running VMs (`--all` includes stopped VMs from VMware inventory) with IP, OS, and live SSH port status |
-| `vmssh <alias>` | Fuzzy-matches `<alias>` (or list number like `vmssh 1`), syncs IP, and connects immediately |
-| `vmssh sync` | Re-discovers all running VMs and updates `~/.ssh/config.d/vmssh.conf` so native `ssh <alias>` just works |
-| `vmssh bootstrap <alias>` | Installs/enables OpenSSH Server, opens TCP 22 in the guest firewall, and installs your SSH public key |
-| `vmssh alias <vm> <short> -u <user>` | Pins a short friendly alias (e.g., `ub22`, `mint`, `dc01`), default user, port, or static IP |
-| `vmssh exec <alias\|all> -- <cmd>` | Runs `<cmd>` in parallel across one, comma-separated (`ub22,mint`), or `all` running VMs |
-| `vmssh push <file> <alias\|all> [dir]` | Copies a local file or directory to one or `all` VMs in parallel |
-| `vmssh pull <alias>:<remote> [local]` | Downloads a file or directory (`-r`) from a VM back to your host |
-| `vmssh power <alias> <action>` | Controls VM power & snapshots: `start` (`--nogui`), `stop` (`--hard`), `suspend`, `reset`, `snapshot`, `revert`, `snapshots` |
-| `vmssh forget <alias\|all>` | Clears cached VM host keys from `~/.ssh/known_hosts_vmssh` (handy after snapshot reverts) |
-| `vmssh doctor` | Diagnoses `vmrun`, provider, SSH client, keypair, `~/.ssh/config` include, DHCP/ARP resolvers, and VMs |
-
----
-
-## Bootstrapping a Fresh VM (`vmssh bootstrap`)
-
-When a brand-new VM doesn't have SSH enabled or doesn't have your key yet:
+### 1. "Why won't SSH connect?" (`vmssh fix`)
+Stop scrolling through 200 lines of `ssh -vvv` output:
 
 ```bash
-vmssh bootstrap <alias>
+# Audit & auto-fix local ~/.ssh permissions, missing .pub files, ssh-agent bloat, config syntax
+vmssh fix
+vmssh fix --fix
+
+# Install safe global defaults (ServerAliveInterval, AddKeysToAgent, macOS UseKeychain, ControlMaster)
+vmssh fix --defaults
+
+# Diagnose a specific broken host (DNS -> TCP + latency + SSH banner -> ssh -vvv parser)
+vmssh fix prod-web
+vmssh fix prod-web --fix     # repairs permissions, stale known_hosts, IdentitiesOnly, or legacy algos & re-tests
 ```
 
-Supports three modes (`--mode auto|vmrun|ssh|oneliner`):
-1. **`--mode vmrun` (zero-touch via VMware Tools)** — Prompts once for guest credentials (hidden, never saved), runs inside the guest via `vmrun runProgramInGuest`, installs `openssh-server` (Linux) or `OpenSSH.Server` (Windows), enables the service, opens TCP 22, and adds `~/.ssh/vmssh_ed25519.pub` to `authorized_keys`.
-2. **`--mode ssh`** — Connects via password SSH, installs your public key (Linux or Windows), remembers your username, and re-syncs aliases.
-3. **`--mode oneliner` (no VMware Tools needed)** — Generates a self-contained copy-paste command (Bash for Linux, PowerShell for Windows) with your public key embedded and copies it straight to your clipboard. Paste it once in the VM terminal, then run `vmssh sync`.
+Automatically diagnoses:
+- **`REMOTE HOST IDENTIFICATION HAS CHANGED`** — Pinpoints offending `known_hosts` file/line, backs it up, and removes stale host/IP/`[host]:port` entries.
+- **`Permissions 0644 are too open` / `Bad owner or permissions`** — Fixes POSIX modes (`700`/`600`) or Windows NTFS ACLs (`icacls`).
+- **`Too many authentication failures`** — Detects `ssh-agent` bloat (>5 keys) and enables `IdentitiesOnly yes`.
+- **`Permission denied (publickey)`** — Lists every key tried, shows which auth methods the server accepts, catches missing `IdentityFile`s, flags common cloud username mismatches (`ubuntu`/`ec2-user`/`admin`/`root`), and suggests `vmssh copy-id` or remote permission fixes.
+- **OpenSSH 8.8+ legacy algorithm failures** — Parses `no matching host key type / KEX / cipher` and `no mutual signature algorithm` (`ssh-rsa`) right from the trace and writes a scoped per-host compatibility stanza.
+- **`ProxyJump` & `fail2ban` resets** — Identifies failing bastion hops and immediate handshake resets.
 
----
-
-## How IP Resolution Works (Even Without VMware Tools)
-
-For each running VM, `vmssh` resolves the guest IP through a 3-tier pipeline:
-1. **Static IP override** (if configured via `vmssh alias <vm> <name> --ip <ip>`).
-2. **`vmrun getGuestIPAddress`** (instant when VMware Tools / `open-vm-tools` is running).
-3. **VMware DHCP leases + Host ARP table** — Reads MAC addresses from the `.vmx` file (`ethernet*.generatedAddress` / `ethernet*.address`) and matches them against VMware's `vmnet-dhcpd-*.leases` / `vmnetdhcp.leases` and the host ARP/neighbor cache.
-
----
-
-## Examples
+### 2. Clean Host Management & Fuzzy Picker (`vmssh`, `add`, `ls`, `show`, `tag`)
+Works seamlessly with your existing `~/.ssh/config` AND lets you add/tag hosts without hand-editing indentation:
 
 ```bash
-# Pin short names & default users once
-vmssh alias "Ubuntu 22.04 Server" ub22 --user sysadmin
-vmssh alias "Linux Mint 22" mint --user student
+# Open interactive fuzzy picker across ALL ~/.ssh/config hosts + managed hosts + local VMs/containers
+vmssh
 
-# Sync once and use native SSH / scp / VS Code Remote-SSH anywhere
+# Add hosts cleanly (written to ~/.ssh/config.d/vmssh-hosts.conf, auto-included by ~/.ssh/config)
+vmssh add prod-web ubuntu@203.0.113.10 -t prod,web -i ~/.ssh/id_ed25519 --identities-only
+vmssh add internal-db admin@10.0.1.50:2222 -J prod-web -t prod,db
+vmssh add old-switch admin@192.168.1.1 --legacy
+
+# Tag ANY existing ~/.ssh/config host for group commands
+vmssh tag my-existing-server prod
+
+# List all hosts with live reachability & latency (filter by tag or source)
+vmssh ls
+vmssh ls --tag prod
+vmssh ls --source vmware
+
+# Inspect effective resolved OpenSSH config (ssh -G), tags, and live SSH banner
+vmssh show prod-web
+```
+
+### 3. Human-Friendly Managed Tunnels (`vmssh tunnel`)
+No more memorizing `-L`/`-R`/`-D`/`-N`/`-f` or wondering if a background tunnel silently died:
+
+```bash
+# Shorthand local port forward: localhost:15432 -> remote localhost:5432 (background + auto-reconnect)
+vmssh tunnel prod-db 15432:5432 -d
+
+# Forward through a bastion to an internal RDS/host
+vmssh tunnel local bastion 15432:rds.internal:5432 -n prod-rds -d
+
+# Expose local dev server (port 3000) on remote port 8080
+vmssh tunnel remote dev-box 8080:3000 -d
+
+# Start a SOCKS5 proxy on localhost:1080
+vmssh tunnel socks bastion 1080 -d
+
+# Manage active tunnels
+vmssh tunnel ls
+vmssh tunnel logs prod-rds
+vmssh tunnel stop prod-rds    # or `vmssh tunnel stop all`
+```
+
+### 4. Resilient Connections, Cross-Platform Keys & Fleet Ops
+```bash
+# Auto-reconnect on Wi-Fi drops / laptop sleep + attach/create a remote tmux session
+vmssh prod-web --reconnect --tmux work
+
+# Cross-platform ssh-copy-id (works on Windows too! Supports Linux & Windows OpenSSH remotes)
+vmssh copy-id ubuntu@10.0.0.5
+vmssh copy-id admin@win-server --windows
+
+# List, generate, and audit SSH keys (flags DSA, weak RSA < 3072, bad perms, missing .pub)
+vmssh key ls
+vmssh key gen work_ed25519 --add
+vmssh key audit --fix
+
+# Remove stale host keys from BOTH ~/.ssh/known_hosts and ~/.ssh/known_hosts_vmssh
+vmssh forget prod-web
+
+# Parallel commands & file transfers across hosts, @tag groups, or all
+vmssh exec @prod -- 'hostname && uptime -p'
+vmssh push ./deploy.sh @prod /tmp
+vmssh pull prod-web:/var/log/nginx/error.log ./
+```
+
+### 5. Local VM & Container Auto-Discovery (VMware, Docker, VirtualBox, Multipass, UTM, Tailscale)
+
+#### VMware Fusion / Workstation / Player — Step-by-Step
+Install `vmssh` on your **host machine** (Windows, Linux, or macOS) to auto-discover and connect to your VMware guests:
+
+1. **Install on the host** (see [One-Line Install](#one-line-install) above) and verify `vmrun` is detected:
+   ```bash
+   vmssh doctor
+   ```
+   - **VMware Workstation (Windows/Linux):** Auto-detects `vmrun` (including Windows Registry & default install paths) and uses `-T ws`.
+   - **VMware Fusion (macOS):** Auto-detects `vmrun` inside `VMware Fusion.app` and uses `-T fusion`.
+   - *(Optional)* Force a provider or custom `vmrun` path with `VMSSH_PROVIDER=ws|fusion|player` or `VMSSH_VMRUN=/path/to/vmrun`.
+2. **Start your VM and sync SSH aliases:**
+   ```bash
+   vmssh sync                    # discovers running VMs (vmrun -> DHCP -> ARP) and writes ~/.ssh/config.d/vmssh.conf
+   vmssh ls --source vmware      # view discovered VMware VMs & live SSH reachability
+   ```
+   *Tip: Install VMware Tools (`open-vm-tools` on Linux guests) so `vmrun` can read the guest IP and run bootstrap commands directly.*
+3. **Bootstrap SSH on a fresh VM (installs OpenSSH Server, opens firewall, adds your key):**
+   ```bash
+   vmssh bootstrap <vm-alias>                 # auto-uses ssh, vmrun runProgramInGuest, or oneliner
+   vmssh bootstrap <vm-alias> --mode oneliner # generates a Bash/PowerShell command to paste into the VM console
+   ```
+4. **Pin a short alias, connect, and manage power/snapshots:**
+   ```bash
+   vmssh alias "Ubuntu 22.04 Server" ub22 -u sysadmin
+   vmssh ub22                                 # or: ssh ub22
+   vmssh power ub22 start --nogui             # also: stop, snapshot <name>, revert <name>
+   ```
+
+> **Using `vmssh` *inside* a VMware guest VM?** Install it directly inside the guest with the same one-line installer. All SSH features (`add`, `fix`, `tunnel`, `copy-id`, `exec`) work normally, and local hypervisor discovery is skipped automatically (or set `VMSSH_PROVIDERS=none`).
+
+#### Other Local Providers (Docker, VirtualBox, Multipass, UTM, Tailscale)
+```bash
+# Discover running local VMs & SSH-enabled containers and sync ~/.ssh/config.d/vmssh.conf
 vmssh sync
-ssh ub22
-
-# Copy a script to every running VM and inspect status in parallel
-vmssh push ./setup.sh all /tmp
-vmssh exec all -- 'hostname && uptime -p'
-
-# Snapshot workflow for testing in local labs
-vmssh power ub22 snapshot clean-state
-vmssh power ub22 revert clean-state
-vmssh forget ub22
+vmssh sync --tailscale
 ```
 
 ---
 
-## Competition / Lab Note
+## Command Reference
 
-`vmssh` is built for **personal homelabs, VMware dev environments, and practice/training VMs**. If you participate in competitions like CyberPatriot, do **not** use `vmssh power snapshot`/`revert` on live scored images (which can violate image-integrity rules) and do **not** install/enable SSH (`vmssh bootstrap`) on images where SSH is not a required service. Always follow your competition's official Rules Book.
+| Command | Description |
+| --- | --- |
+| `vmssh` | Unified fuzzy picker across `~/.ssh/config`, managed hosts, and discovered VMs/containers |
+| `vmssh <host>` | Connect to any host (supports fuzzy match, `user@host`, `--reconnect`, `--tmux [name]`) |
+| `vmssh fix [host]` | Diagnose local `~/.ssh` hygiene or a specific host (`--fix`, `--defaults`, `-v`, `--json`) |
+| `vmssh doctor [--fix]` | Full environment audit: `ssh`, keys, `ssh-agent`, config syntax, providers, tunnels, hosts |
+| `vmssh ls` | Unified host list with live latency & source (`--tag`, `--source`, `-a/--all`, `--json`) |
+| `vmssh add <alias> <target>` | Add/update a managed host in `~/.ssh/config.d/vmssh-hosts.conf` |
+| `vmssh rm <alias>` | Remove a managed host cleanly |
+| `vmssh show <host>` | Inspect resolved `ssh -G` config, tags, latency, and live SSH banner |
+| `vmssh tag <host> <tags...>` | Add or remove (`--rm`) tags on any host |
+| `vmssh tunnel ...` | Managed `local`, `remote`, `socks` tunnels (`ls`, `stop`, `logs`, `-d` auto-reconnect) |
+| `vmssh copy-id <host>` | Cross-platform public key installer (Linux & Windows remotes) |
+| `vmssh key <ls\|gen\|audit>` | List, generate Ed25519 keys, and audit key security/permissions |
+| `vmssh forget <host\|all>` | Clean stale host keys from `~/.ssh/known_hosts` & `known_hosts_vmssh` |
+| `vmssh exec <target> -- <cmd>` | Parallel command execution across hosts, `@tag` groups, `source:<src>`, or `all` |
+| `vmssh push` / `vmssh pull` | Parallel upload / download via `scp` across any host or `@tag` group |
+| `vmssh sync` / `discover` | Auto-discover VMware, Docker, VirtualBox, Multipass, UTM, Tailscale & sync SSH config |
+| `vmssh alias` / `bootstrap` / `power` | Pin VMware aliases, bootstrap SSH on fresh VMs, and control VM power/snapshots |
 
-## Configuration & Environment Overrides
+---
 
-- Config: `~/.config/vmssh/config.json` (Windows: `%APPDATA%\vmssh\config.json`)
-- Managed SSH aliases: `~/.ssh/config.d/vmssh.conf`
-- Isolated known hosts: `~/.ssh/known_hosts_vmssh`
-- Env overrides: `VMSSH_VMRUN`, `VMSSH_PROVIDER` (`fusion`|`ws`|`player`), `VMSSH_NO_PYTHON=1` (Windows PS 5.1 fallback)
+## Configuration & Environment Variables
+
+- **Config**: `~/.config/vmssh/config.json` (Windows: `%APPDATA%\vmssh\config.json`)
+- **Managed hosts (`vmssh add`)**: `~/.ssh/config.d/vmssh-hosts.conf`
+- **Auto-discovered hosts (`vmssh sync`)**: `~/.ssh/config.d/vmssh.conf`
+- **Resilient global defaults (`vmssh fix --defaults`)**: `~/.ssh/config.d/zz-vmssh-defaults.conf`
+- **Env overrides**:
+  - `VMSSH_PROVIDERS` — Comma-separated discovery providers (default: `vmware,docker,vbox,multipass,utm`; set `none` to disable local discovery, or include `tailscale`)
+  - `VMSSH_VMRUN` / `VMSSH_PROVIDER` (`fusion`|`ws`|`player`)
+  - `VMSSH_HOME` / `VMSSH_CONFIG_DIR` — Override home/config paths (useful for testing or isolated profiles)
+  - `VMSSH_NO_PYTHON=1` — Force pure PowerShell 5.1 fallback on Windows
 
 ## License
 

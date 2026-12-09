@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  vmssh — POSIX launcher for macOS (VMware Fusion/Workstation) & Linux
+#  vmssh — POSIX launcher for macOS & Linux
 # -----------------------------------------------------------------------------
-#  Symlinked to ~/.local/bin/vmssh by Tools/vmssh/install.sh, or run directly:
-#      bash Tools/vmssh/vmssh.sh [command] [args...]
+#  Symlinked to ~/.local/bin/vmssh by install.sh, or run directly:
+#      bash vmssh.sh [command] [args...]
 # =============================================================================
 
 set -euo pipefail

@@ -1,16 +1,18 @@
 ﻿# =============================================================================
 #  vmssh.ps1 — Windows PowerShell 5.1+ launcher & native fallback for vmssh
 # -----------------------------------------------------------------------------
-#  Uses Tools\vmssh\vmssh.py when Python 3 is installed (full feature parity).
+#  Uses vmssh.py when Python 3.8+ is installed (full v2 feature set: diagnose &
+#  auto-fix, unified host manager, managed tunnels, copy-id, key audit, fleet
+#  exec/push/pull, and multi-provider VM/container discovery).
 #  If Python 3 is not installed on Windows, falls back to a built-in pure
 #  PowerShell 5.1 engine for init, ls, sync, connect/ssh, exec, push, doctor,
 #  and bootstrap (--mode oneliner / vmrun).
 #
 #  Usage:
-#      powershell -NoProfile -ExecutionPolicy Bypass -File Tools\vmssh\vmssh.ps1
-#      vmssh ls
-#      vmssh sync
-#      vmssh <alias>
+#      vmssh
+#      vmssh fix <host> --fix
+#      vmssh add prod ubuntu@1.2.3.4
+#      vmssh tunnel prod 15432:5432 -d
 # =============================================================================
 
 [CmdletBinding()]

@@ -1096,29 +1096,41 @@ def read_arp_table() -> Dict[str, str]:
     return mac_to_ip
 
 
-def discover_inventory_vmx(cfg: Dict[str, Any]) -> List[Path]:
-    """Find registered / known .vmx paths (including stopped VMs)."""
+_VMX_SKIP_DIRS = {
+    ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__",
+    "Library", "AppData", "Application Data", "$RECYCLE.BIN", "System Volume Information",
+    ".Trash", ".cache", ".npm", ".cargo", "go", "Pictures", "Music", "Movies", "Videos",
+}
+
+
+def discover_inventory_vmx(cfg: Dict[str, Any], extra_dirs: Optional[Sequence[Path]] = None) -> List[Path]:
+    """Find registered / known .vmx paths (including stopped VMs & CyberPatriot folders)."""
     found: List[Path] = []
     seen: Set[str] = set()
 
     def _add(p: Path) -> None:
         try:
             rp = str(p.expanduser())
-            if rp not in seen and Path(rp).is_file():
-                seen.add(rp)
+            norm = os.path.normcase(os.path.normpath(rp))
+            if norm not in seen and Path(rp).is_file():
+                seen.add(norm)
                 found.append(Path(rp))
         except OSError:
             pass
 
     inv_files: List[Path] = []
+    pref_files: List[Path] = []
     if IS_MACOS:
         inv_files.append(home_dir() / "Library/Application Support/VMware Fusion/vmInventory")
+        pref_files.append(home_dir() / "Library/Preferences/VMware Fusion/preferences")
     elif IS_WINDOWS:
         appdata = os.environ.get("APPDATA")
         if appdata:
             inv_files.append(Path(appdata) / "VMware" / "inventory.vmls")
+            pref_files.append(Path(appdata) / "VMware" / "preferences.ini")
     else:
         inv_files.append(home_dir() / ".vmware" / "inventory.vmls")
+        pref_files.append(home_dir() / ".vmware" / "preferences")
 
     cfg_re = re.compile(r'\.config\s*=\s*"([^"]+\.vmx)"', re.IGNORECASE)
     for inv in inv_files:
@@ -1131,26 +1143,69 @@ def discover_inventory_vmx(cfg: Dict[str, Any]) -> List[Path]:
             except OSError:
                 pass
 
+    # VMware Workstation/Player/Fusion MRU list in preferences(.ini) — catches VMs opened from anywhere
+    mru_re = re.compile(r'(?:filename|vmx|config)\s*=\s*"([^"]+\.vmx)"', re.IGNORECASE)
+    for pref in pref_files:
+        if pref.is_file():
+            try:
+                for line in pref.read_text(encoding="utf-8", errors="replace").splitlines():
+                    m = mru_re.search(line)
+                    if m:
+                        _add(Path(m.group(1)))
+            except OSError:
+                pass
+
     search_dirs: List[Path] = [Path(d).expanduser() for d in cfg.get("vm_dirs", [])]
+    if extra_dirs:
+        search_dirs.extend(Path(d).expanduser() for d in extra_dirs)
+
+    h = home_dir()
     if IS_MACOS:
         search_dirs.extend([
-            home_dir() / "Virtual Machines.localized",
-            home_dir() / "Virtual Machines",
+            h / "Virtual Machines.localized",
+            h / "Virtual Machines",
+            h / "Desktop",
+            h / "Downloads",
+            h / "CyberPatriot",
         ])
     elif IS_WINDOWS:
-        search_dirs.append(home_dir() / "Documents" / "Virtual Machines")
+        search_dirs.extend([
+            h / "Documents" / "Virtual Machines",
+            h / "Desktop",
+            h / "Downloads",
+            h / "CyberPatriot",
+            h / "Documents" / "CyberPatriot",
+            Path(r"C:\CyberPatriot"),
+            Path(r"C:\VMs"),
+        ])
     else:
-        search_dirs.append(home_dir() / "vmware")
+        search_dirs.extend([
+            h / "vmware",
+            h / "Desktop",
+            h / "Downloads",
+            h / "CyberPatriot",
+        ])
 
+    visited_dirs: Set[str] = set()
     for sdir in search_dirs:
         if not sdir.is_dir():
             continue
+        norm_sdir = os.path.normcase(os.path.normpath(str(sdir)))
+        if norm_sdir in visited_dirs:
+            continue
+        visited_dirs.add(norm_sdir)
+        # Deeper walk in dedicated VM/CyberPatriot dirs, shallower in Desktop/Downloads
+        max_depth = 3 if sdir.name.lower() in ("desktop", "downloads") else 4
         try:
             for root, dirs, files in os.walk(sdir):
                 depth = len(Path(root).relative_to(sdir).parts)
-                if depth > 2:
+                if depth >= max_depth:
                     dirs[:] = []
-                    continue
+                else:
+                    dirs[:] = [
+                        d for d in dirs
+                        if d not in _VMX_SKIP_DIRS and not (d.startswith(".") and not d.endswith(".vmwarevm"))
+                    ]
                 for fname in files:
                     if fname.lower().endswith(".vmx"):
                         _add(Path(root) / fname)
@@ -1164,24 +1219,40 @@ def discover_inventory_vmx(cfg: Dict[str, Any]) -> List[Path]:
     return found
 
 
-def get_running_vmx_list(vmrun_path: Optional[str], provider: str) -> List[str]:
-    if not vmrun_path:
-        return []
-    try:
-        res = run_vmrun(vmrun_path, provider, ["list"], timeout=10.0)
-    except Exception as exc:
-        log_warn(f"vmrun list failed: {exc}")
-        return []
-    if res.returncode != 0:
-        return []
+def _parse_vmrun_list_output(stdout: str) -> List[str]:
     vmxs: List[str] = []
-    for line in res.stdout.splitlines():
+    for line in stdout.splitlines():
         line = line.strip()
         if not line or line.lower().startswith("total running vms"):
             continue
         if line.lower().endswith(".vmx"):
             vmxs.append(line)
     return vmxs
+
+
+def get_running_vmx_list(vmrun_path: Optional[str], provider: str) -> List[str]:
+    if not vmrun_path:
+        return []
+    providers_to_try = [provider]
+    # On Windows/Linux, Workstation Pro (`ws`) and Workstation Player (`player`) often coexist
+    if not IS_MACOS:
+        if provider == "ws":
+            providers_to_try.append("player")
+        elif provider == "player":
+            providers_to_try.append("ws")
+
+    for prov in providers_to_try:
+        try:
+            res = run_vmrun(vmrun_path, prov, ["list"], timeout=10.0)
+        except Exception as exc:
+            if prov == providers_to_try[-1]:
+                log_warn(f"vmrun list failed: {exc}")
+            continue
+        if res.returncode == 0:
+            vmxs = _parse_vmrun_list_output(res.stdout)
+            if vmxs or prov == providers_to_try[-1]:
+                return vmxs
+    return []
 
 
 def lookup_vm_override(
@@ -3838,7 +3909,10 @@ PUBKEY="$(printf %s "{pub_b64}" | base64 -d)"
 touch "$HOME/.ssh/authorized_keys"
 chmod 600 "$HOME/.ssh/authorized_keys"
 grep -qxF "$PUBKEY" "$HOME/.ssh/authorized_keys" || printf '%s\\n' "$PUBKEY" >> "$HOME/.ssh/authorized_keys"
+GUEST_IP="$(hostname -I 2>/dev/null | awk '{{print $1}}')"
+[ -n "$GUEST_IP" ] || GUEST_IP="$(ip -4 addr show scope global 2>/dev/null | awk '/inet /{{sub(/\\/.*/, "", $2); print $2; exit}}')"
 echo "VMSSH_BOOTSTRAP_OK"
+[ -n "$GUEST_IP" ] && echo "VMSSH_CONNECT: $(whoami)@$GUEST_IP" || true
 """
 
 
@@ -3868,7 +3942,9 @@ if (Test-Path 'C:\\ProgramData\\ssh') {{
     }}
     & icacls.exe $adminAk /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
 }}
+$ip = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object {{ $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' }} | Select-Object -First 1 -ExpandProperty IPAddress)
 Write-Output 'VMSSH_BOOTSTRAP_OK'
+if ($ip) {{ Write-Output "VMSSH_CONNECT: $env:USERNAME@$ip" }}
 """
 
 
@@ -4955,6 +5031,308 @@ def cmd_path(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     return 0
 
 
+def _open_ssh_session(host: HostEntry, cfg: Dict[str, Any]) -> int:
+    cmd = _build_ssh_cmd_for_host(host, cfg, user_override=host.user or None)
+    log_info(f"Connecting to {c_bold(host.alias)} ({host.user + '@' if host.user else ''}{host.hostname}:{host.port}) ...")
+    rc = subprocess.call(cmd)
+    if rc == 255:
+        log_warn(f"SSH connection failed (exit 255). Diagnose & auto-fix with: vmssh fix {host.alias}")
+    return rc
+
+
+def _is_cyberpatriot_vm(vm: HostEntry) -> bool:
+    hay = f"{vm.alias} {vm.display_name} {vm.vmx_path}".lower()
+    return any(tok in hay for tok in ("cyberpatriot", "cpat", "cp1", "cp2", "cp_", "cp-", "round", "semifinal", "practice"))
+
+
+def _print_cyberpatriot_oneliner(pubkey: str, is_windows: bool) -> str:
+    oneliner = build_oneliner(pubkey, is_windows=is_windows)
+    copied = copy_to_clipboard(oneliner)
+    os_label = "Windows (Run PowerShell as Administrator)" if is_windows else "Linux (Terminal / Bash)"
+    log_ok(f"CyberPatriot SSH setup one-liner for {os_label}:")
+    print()
+    print(oneliner)
+    print()
+    if copied:
+        log_info("Copied to your clipboard! Paste it into the VM console and press Enter.")
+    else:
+        log_info("Copy and paste the command above into the VM console and press Enter.")
+    log_info("It will install/start OpenSSH Server, open port 22, install your key, and print `VMSSH_CONNECT: user@ip`.")
+    return oneliner
+
+
+def cmd_cyberpatriot(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    """Guided one-command workflow for VMware CyberPatriot VMs."""
+    key_path = ensure_ssh_key(Path(args.key or cfg.get("identity_file") or default_key_path()).expanduser())
+    ensure_ssh_config_include()
+    pubkey = Path(f"{key_path}.pub").read_text(encoding="utf-8").strip()
+
+    # Fast-path: standalone guest one-liner (works even without vmrun or a found .vmx)
+    if args.oneliner:
+        if args.windows:
+            is_win = True
+        elif args.linux:
+            is_win = False
+        else:
+            choice = input("Guest OS inside CyberPatriot VM — [1] Linux (Ubuntu/Debian/Mint) or [2] Windows [1]: ").strip()
+            is_win = choice == "2" or choice.lower().startswith("w")
+        _print_cyberpatriot_oneliner(pubkey, is_windows=is_win)
+        log_info("Once it prints `VMSSH_CONNECT: user@ip`, connect with: `vmssh add cp <user@ip> && vmssh cp`")
+        return 0
+
+    # Save any --scan directory to config so future sync/ls commands find it automatically
+    extra_dirs: List[Path] = []
+    if args.scan:
+        scan_p = Path(args.scan).expanduser().resolve()
+        if scan_p.is_dir():
+            extra_dirs.append(scan_p)
+            vm_dirs = list(cfg.get("vm_dirs", []))
+            if str(scan_p) not in vm_dirs:
+                vm_dirs.append(str(scan_p))
+                cfg["vm_dirs"] = vm_dirs
+                save_config(cfg)
+                log_ok(f"Saved VM scan directory: {scan_p}")
+        else:
+            log_warn(f"Scan directory does not exist: {scan_p}")
+
+    # If user passed a direct .vmx file or directory as target, handle it cleanly
+    target_arg = (args.target or "").strip()
+    direct_vmx: Optional[Path] = None
+    if target_arg:
+        tp = Path(target_arg).expanduser()
+        if tp.is_file() and tp.suffix.lower() == ".vmx":
+            direct_vmx = tp.resolve()
+        elif tp.is_dir():
+            extra_dirs.append(tp.resolve())
+            target_arg = ""
+
+    log_info("Scanning for VMware / CyberPatriot VMs (running + stopped) ...")
+    vms = discover_vms(cfg, include_stopped=True, probe_ssh=True, wait_ip=False)
+
+    # Also include any .vmx found in extra_dirs or direct_vmx not already discovered
+    known_vmxs = {os.path.normcase(os.path.normpath(v.vmx_path)) for v in vms if v.vmx_path}
+    extra_vmxs: List[Path] = []
+    if direct_vmx:
+        extra_vmxs.append(direct_vmx)
+    if extra_dirs:
+        extra_vmxs.extend(discover_inventory_vmx(cfg, extra_dirs=extra_dirs))
+    for ep in extra_vmxs:
+        norm = os.path.normcase(os.path.normpath(str(ep)))
+        if norm not in known_vmxs:
+            known_vmxs.add(norm)
+            meta = parse_vmx(ep)
+            vms.append(
+                HostEntry(
+                    alias=sanitize_alias(meta["display_name"]),
+                    user=str(cfg.get("default_user") or ""),
+                    port=22,
+                    identity_file=str(key_path),
+                    source="vmware",
+                    description=meta["display_name"],
+                    display_name=meta["display_name"],
+                    vmx_path=str(ep),
+                    guest_os=meta["guest_os"],
+                    is_windows=meta["is_windows"],
+                    running=False,
+                    macs=meta["macs"],
+                )
+            )
+
+    # Sort: CyberPatriot VMs first, then running VMs, then alphabetical
+    vms.sort(key=lambda v: (0 if _is_cyberpatriot_vm(v) else 1, 0 if v.running else 1, v.alias))
+
+    if not vms:
+        log_warn("No VMware .vmx files found in standard, Desktop, Downloads, or CyberPatriot folders.")
+        print()
+        print("  [1] Enter the folder or .vmx path of your CyberPatriot VM")
+        print("  [2] Generate a copy-paste SSH setup one-liner to run inside the VM (no vmrun needed)")
+        print("  [3] Enter the VM's user@ip directly")
+        choice = input("\nChoose [1/2/3] (default 2): ").strip() or "2"
+        if choice == "1":
+            p_raw = input("Folder or .vmx path: ").strip().strip('"').strip("'")
+            if not p_raw:
+                return 1
+            args.target = p_raw
+            return cmd_cyberpatriot(args, cfg)
+        if choice == "3":
+            raw_target = input("Enter user@ip (e.g. cyberpatriot@192.168.100.128): ").strip()
+            if not raw_target:
+                return 1
+            alias_name = input("Short alias to save as [cp]: ").strip() or "cp"
+            add_ns = argparse.Namespace(
+                alias=alias_name, target=raw_target, user=None, port=None,
+                identity_file=str(key_path), proxy_jump=None, tags="cyberpatriot",
+                identities_only=True, legacy=False,
+            )
+            cmd_add(add_ns, cfg)
+            if not args.no_connect:
+                return _open_ssh_session(
+                    HostEntry(alias=alias_name, ip=raw_target.split("@")[-1], user=raw_target.split("@")[0] if "@" in raw_target else "", identity_file=str(key_path)),
+                    cfg,
+                )
+            return 0
+        # Default: choice == "2"
+        os_choice = input("Guest OS — [1] Linux or [2] Windows [1]: ").strip()
+        _print_cyberpatriot_oneliner(pubkey, is_windows=(os_choice == "2" or os_choice.lower().startswith("w")))
+        raw_conn = input("After pasting in the VM, enter the printed `user@ip` (or press Enter to finish): ").strip()
+        if raw_conn:
+            alias_name = input("Short alias to save as [cp]: ").strip() or "cp"
+            add_ns = argparse.Namespace(
+                alias=alias_name, target=raw_conn, user=None, port=None,
+                identity_file=str(key_path), proxy_jump=None, tags="cyberpatriot",
+                identities_only=True, legacy=False,
+            )
+            cmd_add(add_ns, cfg)
+            if not args.no_connect:
+                hosts = discover_all_hosts(cfg, include_stopped=False, probe_ssh=False)
+                h = resolve_single_host(hosts, alias_name, cfg=cfg, allow_adhoc=True)
+                if h:
+                    return _open_ssh_session(h, cfg)
+        return 0
+
+    # Select VM
+    vm: Optional[HostEntry] = None
+    if direct_vmx:
+        norm_d = os.path.normcase(os.path.normpath(str(direct_vmx)))
+        vm = next((v for v in vms if v.vmx_path and os.path.normcase(os.path.normpath(v.vmx_path)) == norm_d), None)
+    elif target_arg:
+        vm = resolve_single_host(vms, target_arg, cfg=cfg, allow_adhoc=False)
+
+    if vm is None:
+        print()
+        print(f"Found {len(vms)} VMware VM(s):")
+        for idx, v in enumerate(vms, 1):
+            state = "RUNNING" if v.running else "STOPPED"
+            ssh_st = "SSH OK" if v.ssh_open else ("NO SSH" if v.ip else "NO IP")
+            os_lbl = "Windows" if v.is_windows else (v.guest_os or "Linux")
+            ip_lbl = v.ip or "-"
+            cp_tag = " [CyberPatriot]" if _is_cyberpatriot_vm(v) else ""
+            print(f"  [{idx}] {v.alias:<28} {state:<8} {ssh_st:<7} {ip_lbl:<16} ({os_lbl}){cp_tag}")
+        print()
+        if len(vms) == 1:
+            vm = vms[0]
+            log_info(f"Auto-selected '{vm.alias}'")
+        else:
+            pick = input(f"Pick a VM [1-{len(vms)}] (default 1): ").strip() or "1"
+            if pick.isdigit() and 1 <= int(pick) <= len(vms):
+                vm = vms[int(pick) - 1]
+            else:
+                vm = resolve_single_host(vms, pick, cfg=cfg, allow_adhoc=False)
+                if not vm:
+                    return 1
+
+    vmrun_path = find_vmrun(cfg)
+    provider = detect_provider(vmrun_path, cfg)
+
+    # Step 1: Boot VM if stopped
+    if not vm.running:
+        ans = input(f"'{vm.alias}' is STOPPED. Start it now? [Y/n]: ").strip().lower()
+        if ans in ("", "y", "yes"):
+            if not vmrun_path:
+                log_warn("vmrun not found — please start the VM manually in VMware, then press Enter.")
+                input("Press Enter once the VM has booted ...")
+            else:
+                log_info(f"Starting '{vm.alias}' via vmrun ...")
+                res = run_vmrun(vmrun_path, provider, ["start", vm.vmx_path], timeout=60.0)
+                if res.returncode != 0 and not IS_MACOS:
+                    alt_prov = "player" if provider == "ws" else "ws"
+                    res = run_vmrun(vmrun_path, alt_prov, ["start", vm.vmx_path], timeout=60.0)
+                    if res.returncode == 0:
+                        provider = alt_prov
+                if res.returncode != 0:
+                    log_warn(f"vmrun start failed ({(res.stderr or res.stdout).strip()}). Start it in VMware GUI and press Enter.")
+                    input("Press Enter once the VM has booted ...")
+                else:
+                    log_ok(f"Started '{vm.alias}'. Waiting for guest IP ...")
+            vm.running = True
+            resolve_ip_for_vm(vm, vmrun_path, provider, read_vmware_dhcp_leases(), read_arp_table(), None, wait_ip=True)
+
+    # Step 2: Ensure IP is known
+    if not vm.ip:
+        resolve_ip_for_vm(vm, vmrun_path, provider, read_vmware_dhcp_leases(), read_arp_table(), None, wait_ip=False)
+
+    if not vm.ip:
+        log_warn(f"Could not auto-detect IP for '{vm.alias}' (VMware Tools may not be running yet).")
+        ip_hint = "ipconfig" if vm.is_windows else "hostname -I"
+        log_info(f"Option A: Check the VM's IP by running `{ip_hint}` inside the VM.")
+        log_info("Option B: Type `oneliner` below to get a copy-paste script that installs SSH AND prints the IP.")
+        raw_ip = input("Enter VM IP (or `user@ip`, or `oneliner`): ").strip()
+        if raw_ip.lower() == "oneliner":
+            _print_cyberpatriot_oneliner(pubkey, is_windows=vm.is_windows)
+            raw_ip = input("After pasting in the VM, enter the printed `user@ip` or IP: ").strip()
+        if "@" in raw_ip:
+            u_part, ip_part = raw_ip.split("@", 1)
+            if u_part:
+                vm.user = u_part
+            raw_ip = ip_part
+        if is_usable_ip(raw_ip):
+            vm.ip = raw_ip
+            vm.ip_source = "static"
+            _save_vm_override(cfg, vm, ip=raw_ip, user=vm.user or None)
+        else:
+            log_fail("A valid IP address is required to connect over SSH.")
+            return 1
+
+    # Step 3: Probe SSH port 22; if closed, guide through bootstrapping SSH
+    ssh_ok, lat, _, _ = probe_ssh_endpoint(vm.ip, vm.port, timeout=1.5, grab_banner=False)
+    vm.ssh_open = ssh_ok
+    vm.latency_ms = lat
+
+    if not vm.ssh_open:
+        log_warn(f"Port {vm.port} (SSH) is closed on {vm.alias} ({vm.ip}). CyberPatriot VMs usually need OpenSSH enabled first.")
+        print()
+        if vmrun_path:
+            print("  [1] Auto-install & enable SSH via vmrun (prompts for VM username + password)")
+            print("  [2] Copy-paste one-liner into the VM console (works without VMware Tools)")
+            print("  [3] Skip and try SSH anyway")
+            b_choice = input("\nChoose [1/2/3] (default 1): ").strip() or "1"
+        else:
+            print("  [2] Copy-paste one-liner into the VM console")
+            print("  [3] Skip and try SSH anyway")
+            b_choice = input("\nChoose [2/3] (default 2): ").strip() or "2"
+
+        if b_choice == "1" and vmrun_path:
+            default_guest = args.user or vm.user or ("Administrator" if vm.is_windows else "cyberpatriot")
+            guest_user = input(f"Guest username inside '{vm.alias}' [{default_guest}]: ").strip() or default_guest
+            vm.user = guest_user
+            bs_ns = argparse.Namespace(
+                target=vm.alias, mode="vmrun", user=guest_user, key=str(key_path),
+                linux=not vm.is_windows, windows=vm.is_windows,
+            )
+            rc = cmd_bootstrap(bs_ns, cfg)
+            if rc != 0:
+                log_warn("Falling back to copy-paste one-liner:")
+                _print_cyberpatriot_oneliner(pubkey, is_windows=vm.is_windows)
+                input("Paste it into the VM console, then press Enter to continue ...")
+        elif b_choice == "2":
+            _print_cyberpatriot_oneliner(pubkey, is_windows=vm.is_windows)
+            raw_after = input("After pasting in the VM, press Enter (or paste `user@ip` if printed): ").strip()
+            if "@" in raw_after:
+                u_part, ip_part = raw_after.split("@", 1)
+                if u_part:
+                    vm.user = u_part
+                if is_usable_ip(ip_part):
+                    vm.ip = ip_part
+
+        # Re-probe SSH
+        vm.ssh_open, vm.latency_ms, _, _ = probe_ssh_endpoint(vm.ip, vm.port, timeout=2.0, grab_banner=False)
+
+    # Step 4: Ensure username is set & saved, sync SSH config, and connect!
+    if args.user:
+        vm.user = args.user
+    if not vm.user:
+        default_guest = "Administrator" if vm.is_windows else "cyberpatriot"
+        vm.user = input(f"SSH username for '{vm.alias}' [{default_guest}]: ").strip() or default_guest
+
+    _save_vm_override(cfg, vm, user=vm.user, ip=vm.ip if vm.ip_source == "static" else None)
+    sync_ssh_config([vm], cfg, quiet=True)
+    log_ok(f"Ready! Saved '{vm.alias}' ({vm.user}@{vm.ip}) -> connect anytime with `vmssh {vm.alias}` or `ssh {vm.alias}`")
+
+    if args.no_connect:
+        return 0
+    return _open_ssh_session(vm, cfg)
+
+
 # ---------------------------------------------------------------------------
 # CLI Argument Parser & Entrypoint
 # ---------------------------------------------------------------------------
@@ -4968,6 +5346,7 @@ KNOWN_SUBCOMMANDS = {
     "copy-id", "key", "keys",
     "exec", "run", "push", "pull", "cp",
     "alias", "bootstrap", "power", "forget",
+    "cyberpatriot", "cpat", "cpvm",
 }
 
 TUNNEL_ACTIONS = {"local", "remote", "socks", "ls", "list", "status", "stop", "logs"}
@@ -5170,6 +5549,21 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("path", help="Add vmssh install directory to your shell rc / User PATH")
     sp.add_argument("--bin-dir", help="Custom bin directory (default: ~/.local/bin or %%LOCALAPPDATA%%\\vmssh)")
 
+    # cyberpatriot (guided all-in-one VMware CyberPatriot workflow)
+    sp = sub.add_parser(
+        "cyberpatriot",
+        aliases=["cpat", "cpvm"],
+        help="Guided 1-command setup & SSH for VMware CyberPatriot VMs (find, boot, enable SSH, connect)",
+    )
+    sp.add_argument("target", nargs="?", help="Optional VM alias, partial name, .vmx path, or folder")
+    sp.add_argument("--scan", help="Extra folder to scan for CyberPatriot .vmx files (saved for future runs)")
+    sp.add_argument("--oneliner", action="store_true", help="Print & copy a guest SSH setup one-liner immediately")
+    sp.add_argument("--linux", action="store_true", help="Force Linux guest one-liner / bootstrap")
+    sp.add_argument("--windows", action="store_true", help="Force Windows guest one-liner / bootstrap")
+    sp.add_argument("-u", "--user", help="Guest SSH username (default: cyberpatriot / Administrator)")
+    sp.add_argument("-i", "--key", help="SSH private key path")
+    sp.add_argument("--no-connect", action="store_true", help="Set up and sync without opening SSH immediately")
+
     return p
 
 
@@ -5233,6 +5627,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return cmd_init(args, cfg)
         if sub == "path":
             return cmd_path(args, cfg)
+        if sub in ("cyberpatriot", "cpat", "cpvm"):
+            return cmd_cyberpatriot(args, cfg)
         if sub in ("ls", "list"):
             return cmd_list(args, cfg)
         if sub in ("sync", "discover"):

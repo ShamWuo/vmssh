@@ -496,6 +496,38 @@ class TestVmsshEndToEnd(unittest.TestCase):
         r_tls = self._run("tunnel", "ls")
         self.assertEqual(r_tls.returncode, 0, r_tls.stderr)
 
+    def test_cyberpatriot_discovery_and_oneliner(self):
+        # Place a CyberPatriot VM inside Downloads (nested) — should be found by discover_inventory_vmx
+        cp_dir = self.home / "Downloads" / "CP17_Round2" / "Ubuntu22"
+        cp_dir.mkdir(parents=True)
+        cp_vmx = cp_dir / "Ubuntu22_CP17.vmx"
+        cp_vmx.write_text(
+            'displayName = "Ubuntu22_CP17"\nguestOS = "ubuntu-64"\n',
+            encoding="utf-8",
+        )
+
+        # Verify `vmssh cpat --oneliner --linux` and `--windows` work standalone without a .vmx
+        r_lin = self._run("cpat", "--oneliner", "--linux")
+        self.assertEqual(r_lin.returncode, 0, r_lin.stderr)
+        self.assertIn("base64 -d | bash", r_lin.stdout)
+        self.assertIn("VMSSH_CONNECT", r_lin.stdout)
+
+        r_win = self._run("cpat", "--oneliner", "--windows")
+        self.assertEqual(r_win.returncode, 0, r_win.stderr)
+        self.assertIn("EncodedCommand", r_win.stdout)
+
+        # Verify `discover_inventory_vmx` finds the nested Downloads CyberPatriot VM
+        orig_home = os.environ.get("VMSSH_HOME")
+        os.environ["VMSSH_HOME"] = str(self.home)
+        try:
+            found = [str(p) for p in vmssh.discover_inventory_vmx({})]
+            self.assertTrue(any("Ubuntu22_CP17.vmx" in p for p in found), f"Not found in {found}")
+        finally:
+            if orig_home is None:
+                os.environ.pop("VMSSH_HOME", None)
+            else:
+                os.environ["VMSSH_HOME"] = orig_home
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -40,6 +40,29 @@ If `vmssh` isn't recognized in your current terminal yet, copy-paste one of thes
 
 ---
 
+## CyberPatriot / VMware Quick Start (1 Command)
+CyberPatriot VMs are often unzipped into `Downloads`/`Desktop` and ship with SSH disabled. Run **one guided command** to find the VM, boot it if stopped, install/enable OpenSSH Server + firewall rules, and connect:
+
+```bash
+vmssh cpat
+```
+
+Useful shortcuts:
+```bash
+# Point directly at a CyberPatriot folder or .vmx file (saved for future runs)
+vmssh cpat --scan ~/Downloads/CyberPatriot
+vmssh cpat "C:\Users\You\Downloads\Ubuntu22_CP17\Ubuntu22.vmx"
+
+# Fastest fallback when VMware Tools / vmrun isn't working:
+# Generates & copies a 1-line command to paste inside the VM (installs SSH + prints user@ip)
+vmssh cpat --oneliner --linux
+vmssh cpat --oneliner --windows
+```
+
+`vmssh cpat` (also `vmssh cyberpatriot`) automatically scans VMware's recent VMs list (`preferences.ini`), `Desktop`, `Downloads`, `Documents\Virtual Machines`, `C:\CyberPatriot`, and `~/CyberPatriot`, and auto-falls back between VMware Workstation Pro (`-T ws`) and Player (`-T player`).
+
+---
+
 ## Real-World SSH Problems It Solves
 
 ### 1. "Why won't SSH connect?" (`vmssh fix`)
@@ -197,6 +220,7 @@ vmssh sync --tailscale
 | `vmssh push` / `vmssh pull` | Parallel upload / download via `scp` across any host or `@tag` group |
 | `vmssh sync` / `discover` | Auto-discover VMware, Docker, VirtualBox, Multipass, UTM, Tailscale & sync SSH config |
 | `vmssh alias` / `bootstrap` / `power` | Pin VMware aliases, bootstrap SSH on fresh VMs, and control VM power/snapshots |
+| `vmssh cyberpatriot` (`cpat`) | Guided 1-command CyberPatriot VMware wizard (find `.vmx`, boot, enable SSH, connect) |
 | `vmssh path` | Add `vmssh`'s install directory to your shell rc (`~/.zshrc`, `~/.bashrc`, etc.) or Windows User `PATH` |
 
 ---

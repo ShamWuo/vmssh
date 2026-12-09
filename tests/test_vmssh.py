@@ -523,6 +523,16 @@ class TestVmsshEndToEnd(unittest.TestCase):
         self.assertIn("192.168.26.139", r_rel.stdout)
         self.assertIn("VMSSH_RELAY", r_rel.stdout)
 
+        # Verify `vmssh cpat --tailscale` generates SSH + Tailscale one-liners
+        r_ts_lin = self._run("cpat", "--tailscale", "--linux")
+        self.assertEqual(r_ts_lin.returncode, 0, r_ts_lin.stderr)
+        self.assertIn("base64 -d | bash", r_ts_lin.stdout)
+        self.assertIn("VMSSH_TAILSCALE_CONNECT", r_ts_lin.stdout)
+
+        r_ts_win = self._run("cpat", "--tailscale", "--windows")
+        self.assertEqual(r_ts_win.returncode, 0, r_ts_win.stderr)
+        self.assertIn("EncodedCommand", r_ts_win.stdout)
+
         # Verify `vmssh add cp ...` warns about subcommand collision instead of suggesting `vmssh cp`
         r_col = self._run("add", "cp", "root@10.0.0.5")
         self.assertEqual(r_col.returncode, 0, r_col.stderr)

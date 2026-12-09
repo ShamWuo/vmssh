@@ -91,6 +91,33 @@ ssh cpat1
 
 ---
 
+### Option C — Remote / Isolated Networks (Tailscale Inside the VM)
+
+If you are connecting from a second computer on a network with **Wi-Fi client isolation** or **without Administrator rights on the VMware PC** (for example, a lab/practice setup where LAN port forwarding isn't available), you can use **Tailscale** inside the VM so both machines share a private `100.x.y.z` overlay network:
+
+1. **On your connecting machine**, make sure [Tailscale](https://tailscale.com) is installed and signed in, then generate the SSH + Tailscale one-liner:
+   ```bash
+   # Linux VM
+   vmssh cpat --tailscale --linux
+
+   # Windows VM
+   vmssh cpat --tailscale --windows
+   ```
+2. **Inside the VM**, paste the command, follow the Tailscale login URL it prints, and note the final line:
+   ```text
+   VMSSH_TAILSCALE_CONNECT: <user>@100.x.y.z
+   ```
+3. **On your connecting machine**, connect directly over Tailscale:
+   ```bash
+   vmssh add cpat1 <user>@<100.x.y.z> -i ~/.ssh/vmssh_ed25519 --identities-only
+   vmssh cpat1
+   ```
+   *(You can also run `vmssh sync --tailscale` to auto-discover Tailscale peers.)*
+
+> **Note:** Always follow your school/organization IT policies and official CyberPatriot competition rules (only install extra software like Tailscale on practice/training VMs where permitted).
+
+---
+
 ## Useful CyberPatriot Commands Once Connected
 
 ```bash

@@ -5150,11 +5150,37 @@ def _is_cyberpatriot_vm(vm: HostEntry) -> bool:
     return any(tok in hay for tok in ("cyberpatriot", "cpat", "cp1", "cp2", "cp_", "cp-", "round", "semifinal", "practice"))
 
 
-def _print_cyberpatriot_oneliner(pubkey: str, is_windows: bool) -> str:
-    oneliner = build_oneliner(pubkey, is_windows=is_windows)
+def _print_cyberpatriot_oneliner(pubkey: str, is_windows: bool, with_tailscale: bool = False) -> str:
+    if with_tailscale:
+        if is_windows:
+            ps = build_windows_bootstrap_ps(pubkey) + (
+                "\nif (-not (Get-Command tailscale -ErrorAction SilentlyContinue)) {\n"
+                "    winget install --id Tailscale.Tailscale -e --accept-source-agreements --accept-package-agreements | Out-Null\n"
+                "}\n"
+                "& 'C:\\Program Files\\Tailscale\\tailscale.exe' up\n"
+                "$tsIp = (& 'C:\\Program Files\\Tailscale\\tailscale.exe' ip -4 2>$null | Select-Object -First 1)\n"
+                "if ($tsIp) { Write-Output \"VMSSH_TAILSCALE_CONNECT: $env:USERNAME@$tsIp\" }\n"
+            )
+            encoded = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
+            oneliner = f"powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}"
+        else:
+            script = build_linux_bootstrap_script(pubkey, sudo_pass=None) + (
+                "\nif ! command -v tailscale >/dev/null 2>&1; then\n"
+                "  curl -fsSL https://tailscale.com/install.sh | sh\n"
+                "fi\n"
+                "run_root tailscale up\n"
+                "TS_IP=\"$(tailscale ip -4 2>/dev/null | head -n1)\"\n"
+                "[ -n \"$TS_IP\" ] && echo \"VMSSH_TAILSCALE_CONNECT: $CONN_USER@$TS_IP\" || true\n"
+            )
+            encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
+            oneliner = f"echo '{encoded}' | base64 -d | bash"
+    else:
+        oneliner = build_oneliner(pubkey, is_windows=is_windows)
+
     copied = copy_to_clipboard(oneliner)
     os_label = "Windows (Run PowerShell as Administrator)" if is_windows else "Linux (Terminal / Bash)"
-    log_ok(f"CyberPatriot SSH setup one-liner for {os_label}:")
+    mode_label = "SSH + Tailscale" if with_tailscale else "SSH"
+    log_ok(f"CyberPatriot {mode_label} setup one-liner for {os_label}:")
     print()
     print(oneliner)
     print()
@@ -5162,7 +5188,10 @@ def _print_cyberpatriot_oneliner(pubkey: str, is_windows: bool) -> str:
         log_info("Copied to your clipboard! Paste it into the VM console and press Enter.")
     else:
         log_info("Copy and paste the command above into the VM console and press Enter.")
-    log_info("It will install/start OpenSSH Server, open port 22, install your key, and print `VMSSH_CONNECT: user@ip`.")
+    if with_tailscale:
+        log_info("It will install/start OpenSSH + Tailscale (follow the login link shown), install your key, and print `VMSSH_TAILSCALE_CONNECT: user@100.x.y.z`.")
+    else:
+        log_info("It will install/start OpenSSH Server, open port 22, install your key, and print `VMSSH_CONNECT: user@ip`.")
     return oneliner
 
 
@@ -5177,8 +5206,8 @@ def cmd_cyberpatriot(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         _print_windows_nat_relay(args.relay.strip(), listen_port=getattr(args, "relay_port", 2222) or 2222)
         return 0
 
-    # Fast-path: standalone guest one-liner (works even without vmrun or a found .vmx)
-    if args.oneliner:
+    # Fast-path: standalone guest one-liner (SSH only, or SSH + Tailscale for NAT/remote networks)
+    if args.oneliner or getattr(args, "tailscale", False):
         if args.windows:
             is_win = True
         elif args.linux:
@@ -5186,8 +5215,14 @@ def cmd_cyberpatriot(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         else:
             choice = input("Guest OS inside CyberPatriot VM — [1] Linux (Ubuntu/Debian/Mint) or [2] Windows [1]: ").strip()
             is_win = choice == "2" or choice.lower().startswith("w")
-        _print_cyberpatriot_oneliner(pubkey, is_windows=is_win)
-        log_info("Once it prints `VMSSH_CONNECT: user@ip`, connect with: `vmssh add cpat1 <user@ip> && vmssh cpat1`")
+        use_ts = bool(getattr(args, "tailscale", False))
+        _print_cyberpatriot_oneliner(pubkey, is_windows=is_win, with_tailscale=use_ts)
+        if use_ts:
+            log_info("Once it prints `VMSSH_TAILSCALE_CONNECT: user@100.x.y.z`, connect with:")
+            log_info("  vmssh add cpat1 <user@100.x.y.z> -i ~/.ssh/vmssh_ed25519 --identities-only && vmssh cpat1")
+            log_info("  (or run `vmssh sync --tailscale` if Tailscale is also installed on this machine)")
+        else:
+            log_info("Once it prints `VMSSH_CONNECT: user@ip`, connect with: `vmssh add cpat1 <user@ip> -i ~/.ssh/vmssh_ed25519 --identities-only && vmssh cpat1`")
         return 0
 
     # Save any --scan directory to config so future sync/ls commands find it automatically
@@ -5668,6 +5703,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("target", nargs="?", help="Optional VM alias, partial name, .vmx path, or folder")
     sp.add_argument("--scan", help="Extra folder to scan for CyberPatriot .vmx files (saved for future runs)")
     sp.add_argument("--oneliner", action="store_true", help="Print & copy a guest SSH setup one-liner immediately")
+    sp.add_argument("--tailscale", action="store_true", help="Print & copy a guest SSH + Tailscale setup one-liner (for remote/NAT networks)")
     sp.add_argument("--relay", metavar="VM_IP", help="Print a 1-line Windows Admin PowerShell NAT port-forward command for a VM IP")
     sp.add_argument("--relay-port", type=int, default=2222, help="Host port for --relay forwarding (default: 2222)")
     sp.add_argument("--linux", action="store_true", help="Force Linux guest one-liner / bootstrap")

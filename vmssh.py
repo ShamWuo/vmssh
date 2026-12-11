@@ -4073,11 +4073,13 @@ def cmd_add(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
 
     hosts_map = cfg.setdefault("hosts", {})
     existing = dict(hosts_map.get(alias) or {})
+    prev_hostname = existing.get("hostname")
     existing["hostname"] = hostname
     user = args.user or parsed["user"] or existing.get("user") or ""
     if user:
         existing["user"] = user
-    port = args.port or parsed["port"] or existing.get("port") or 22
+    fallback_port = existing.get("port") if prev_hostname == hostname else None
+    port = args.port or parsed["port"] or fallback_port or 22
     existing["port"] = int(port)
     if args.key:
         existing["identity_file"] = str(Path(args.key).expanduser())

@@ -249,6 +249,15 @@ class TestVmsshUnit(unittest.TestCase):
         self.assertIn("Set-Location -LiteralPath 'C:\\Work'", dec_ps)
         self.assertIn("Get-Location", dec_ps)
 
+        # Sandbox init scripts (Docker & Multipass)
+        dk_script = vmssh._build_docker_sandbox_init_script("ssh-ed25519 AAAATEST user@host", workspace="/workspace")
+        self.assertIn("authorized_keys", dk_script)
+        self.assertIn("/usr/sbin/sshd -D -e", dk_script)
+        mp_yaml = vmssh._build_multipass_cloud_init("ssh-ed25519 AAAATEST user@host", workspace="/workspace")
+        self.assertIn("#cloud-config", mp_yaml)
+        self.assertIn("ssh-ed25519 AAAATEST user@host", mp_yaml)
+        self.assertIn("ripgrep", mp_yaml)
+
     def test_known_hosts_conflict_detector(self):
         with tempfile.TemporaryDirectory() as td:
             kh = Path(td) / "known_hosts"
@@ -833,7 +842,8 @@ class TestVmsshEndToEnd(unittest.TestCase):
         self.assertEqual(by_id[1]["result"]["protocolVersion"], "2025-03-26")
         self.assertEqual(by_id[2]["result"], {})
         tool_names = {t["name"] for t in by_id[3]["result"]["tools"]}
-        self.assertTrue({"vm_list", "vm_inspect", "vm_exec", "vm_read_file", "vm_edit_file", "vm_bg_start", "vm_power"}.issubset(tool_names))
+        self.assertTrue({"vm_list", "vm_inspect", "vm_wait_ready", "vm_exec", "vm_read_file", "vm_edit_file", "vm_sync_dir", "vm_bg_start", "vm_power"}.issubset(tool_names))
+        self.assertEqual(len(tool_names), 22)
 
         # vm_list respects @lab allowlist (prod-api is hidden)
         list_payload = json.loads(by_id[4]["result"]["content"][0]["text"])
@@ -1016,6 +1026,62 @@ class TestVmsshEndToEnd(unittest.TestCase):
         r_bg3 = _run_mock("bg", "stop", "mockvm", "--job", "tjob1", "--json")
         self.assertEqual(r_bg3.returncode, 0, r_bg3.stderr)
         self.assertTrue(json.loads(r_bg3.stdout)["stopped"])
+
+        # 5. `vmssh agent prep` sets workspace, enables mux, tags @ai, and inspects VM
+        ws_dir = sandbox / "ai_ws"
+        r_prep = _run_mock("agent", "prep", "mockvm", "--workspace", str(ws_dir), "--tag", "ai", "--no-snapshot", "--json")
+        self.assertEqual(r_prep.returncode, 0, r_prep.stderr)
+        prep = json.loads(r_prep.stdout)
+        self.assertTrue(prep["ok"])
+        self.assertEqual(prep["workspace"], str(ws_dir))
+        self.assertEqual(prep["tag"], "ai")
+        self.assertTrue(ws_dir.is_dir())
+
+        # `vmssh inspect` now reports the saved workspace
+        r_ins2 = _run_mock("inspect", "mockvm", "--json")
+        self.assertEqual(json.loads(r_ins2.stdout)["workspace"], str(ws_dir))
+
+        # 6. `vmssh sync-dir` push & pull skips .git and node_modules automatically
+        local_src = self.root / "local_proj"
+        (local_src / "src").mkdir(parents=True)
+        (local_src / "src" / "main.py").write_text("print('hi')\n", encoding="utf-8")
+        (local_src / ".git").mkdir()
+        (local_src / ".git" / "config").write_text("secret", encoding="utf-8")
+        (local_src / "node_modules" / "pkg").mkdir(parents=True)
+        (local_src / "node_modules" / "pkg" / "index.js").write_text("x", encoding="utf-8")
+
+        remote_sync = sandbox / "synced_proj"
+        r_sd_push = _run_mock("sync-dir", str(local_src), f"mockvm:{remote_sync}", "--json")
+        self.assertEqual(r_sd_push.returncode, 0, r_sd_push.stderr)
+        sd_push = json.loads(r_sd_push.stdout)
+        self.assertTrue(sd_push["ok"])
+        self.assertEqual(sd_push["files_synced"], 1)
+        self.assertTrue((remote_sync / "src" / "main.py").is_file())
+        self.assertFalse((remote_sync / ".git").exists())
+        self.assertFalse((remote_sync / "node_modules").exists())
+
+        local_pull = self.root / "pulled_proj"
+        r_sd_pull = _run_mock("sync-dir", str(local_pull), f"mockvm:{remote_sync}", "--pull", "--json")
+        self.assertEqual(r_sd_pull.returncode, 0, r_sd_pull.stderr)
+        self.assertTrue((local_pull / "src" / "main.py").is_file())
+
+        # 7. `vmssh sandbox ls --json` works cleanly when empty
+        r_sbls = _run_mock("sandbox", "ls", "--json")
+        self.assertEqual(r_sbls.returncode, 0, r_sbls.stderr)
+        self.assertEqual(json.loads(r_sbls.stdout)["sandboxes"], [])
+
+        # 8. `vmssh wait` verifies real SSH readiness using a live TCP listener on localhost
+        tcp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp_srv.bind(("127.0.0.1", 0))
+        tcp_srv.listen(5)
+        try:
+            wait_port = tcp_srv.getsockname()[1]
+            self.assertEqual(_run_mock("add", "waitvm", f"dev@127.0.0.1:{wait_port}").returncode, 0)
+            r_wait = _run_mock("wait", "waitvm", "--timeout", "10", "--no-sync", "--json")
+            self.assertEqual(r_wait.returncode, 0, r_wait.stderr)
+            self.assertTrue(json.loads(r_wait.stdout)["ok"])
+        finally:
+            tcp_srv.close()
 
 
 if __name__ == "__main__":

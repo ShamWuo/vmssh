@@ -1,0 +1,45 @@
+{
+  "name": "vmssh",
+  "version": "2.2.0",
+  "description": "AI VM setup, built-in zero-dependency MCP server, and cross-platform SSH toolkit for connecting AI agents to VMs.",
+  "license": "MIT",
+  "author": "ShamWuo",
+  "homepage": "https://github.com/ShamWuo/vmssh#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ShamWuo/vmssh.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ShamWuo/vmssh/issues"
+  },
+  "keywords": [
+    "vmssh",
+    "mcp",
+    "mcp-server",
+    "ai-agents",
+    "vm",
+    "ssh",
+    "sandbox",
+    "vmware",
+    "docker",
+    "multipass",
+    "tailscale",
+    "claude-code",
+    "cursor",
+    "codex"
+  ],
+  "bin": {
+    "vmssh": "bin/vmssh.js"
+  },
+  "files": [
+    "bin/vmssh.js",
+    "vmssh.py",
+    "skills/vmssh/SKILL.md",
+    "README.md",
+    "AGENTS.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=16.0.0"
+  }
+}

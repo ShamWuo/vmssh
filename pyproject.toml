@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vmssh"
+version = "2.2.0"
+description = "AI VM setup, built-in zero-dependency MCP server, and cross-platform SSH toolkit for connecting AI agents to VMs."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.8"
+authors = [{ name = "ShamWuo" }]
+keywords = [
+    "ssh",
+    "vm",
+    "mcp",
+    "mcp-server",
+    "ai-agents",
+    "claude-code",
+    "cursor",
+    "vmware",
+    "docker",
+    "multipass",
+    "tailscale",
+    "sandbox",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Build Tools",
+    "Topic :: System :: Systems Administration",
+]
+
+[project.urls]
+Homepage = "https://github.com/ShamWuo/vmssh"
+Repository = "https://github.com/ShamWuo/vmssh"
+Issues = "https://github.com/ShamWuo/vmssh/issues"
+Documentation = "https://github.com/ShamWuo/vmssh/blob/main/AGENTS.md"
+
+[project.scripts]
+vmssh = "vmssh:main"
+
+[tool.setuptools]
+py-modules = ["vmssh"]

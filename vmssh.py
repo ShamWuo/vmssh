@@ -1,35 +1,23 @@
 #!/usr/bin/env python3
 """
-vmssh — General-Purpose SSH Toolkit, Troubleshooter & Auto-Discovery CLI
-========================================================================
-Fixes real-world SSH headaches across macOS, Linux, and Windows:
-  - Smart SSH diagnostics & auto-fix (`vmssh fix <host>`, `vmssh doctor --fix`):
-      parses `ssh -vvv` failures, repairs bad key/config permissions (POSIX &
-      Windows NTFS), cleans stale `known_hosts` entries, fixes `Too many
-      authentication failures`, detects `ssh-agent` bloat, and resolves legacy
-      algorithm negotiation mismatches.
-  - Unified host manager & fuzzy picker (`vmssh`, `vmssh add/rm/show/tag/ls`):
-      reads your existing `~/.ssh/config` (with recursive `Include` support),
-      manages clean host entries in `~/.ssh/config.d/vmssh-hosts.conf`, and
-      tags any host for group operations.
-  - Managed port forwarding & tunnels (`vmssh tunnel`):
-      human-friendly local, remote, and SOCKS5 tunnels with background PID
-      tracking, port conflict checks, logs, and auto-reconnect watchdog.
-  - Cross-platform key & session tooling (`vmssh copy-id`, `vmssh key`,
-      `vmssh <host> --reconnect --tmux`):
-      Windows-native `copy-id` (Linux & Windows remotes), key security audits,
-      and auto-reconnecting sessions.
-  - Multi-host fleet ops (`vmssh exec`, `vmssh push`, `vmssh pull`) across
-      individual hosts, `@tag` groups, or `all`.
-  - AI Agent integration (`vmssh mcp`, `vmssh agent setup|status|prompt|skill|audit`,
-      `vmssh inspect`, `vmssh read`, `vmssh write`, `vmssh edit`, `vmssh bg`):
-      built-in zero-dependency MCP server (JSON-RPC 2.0 over stdio), 1-command
-      client setup for Claude Code/Desktop, Cursor, Windsurf, VS Code, Codex,
-      Gemini CLI, and Antigravity, host allowlist scoping, read-only mode,
-      audit logging, and safe non-interactive VM file/command/job primitives.
-  - Optional local VM & container auto-discovery (`vmssh sync`, `vmssh discover`):
-      VMware Fusion/Workstation/Player (3-tier vmrun/DHCP/ARP + power/bootstrap),
-      Docker, VirtualBox, Multipass, UTM, and Tailscale.
+vmssh — AI VM Setup, Built-In MCP Server & Zero-Dependency SSH Toolkit
+======================================================================
+Set up VMs for AI agents and let AI agents work inside VMs safely across
+macOS, Linux, and Windows:
+  - 1-Command AI VM Setup (`vmssh sandbox create`, `vmssh agent prep`, `vmssh agent setup`):
+      spin up isolated SSH-ready Linux sandboxes (Multipass / Docker), prepare
+      existing VMware/VirtualBox/UTM/Tailscale/SSH VMs with safety snapshots,
+      workspaces, fast SSH multiplexing, and `@ai` tagging, and wire Claude Code,
+      Claude Desktop, Cursor, Windsurf, VS Code, Codex, Gemini CLI, and Antigravity.
+  - Built-In Zero-Dependency MCP Server (`vmssh mcp`) & Agent CLI:
+      22 structured VM tools (`vm_list`, `vm_sync`, `vm_inspect`, `vm_wait_ready`,
+      `vm_exec`, `vm_read_file`, `vm_write_file`, `vm_edit_file`, `vm_list_dir`,
+      `vm_grep`, `vm_push`, `vm_pull`, `vm_sync_dir`, `vm_bg_*`, `vm_tunnel_*`,
+      `vm_power` snapshots/reverts, `vm_fix`) with `--hosts` allowlist scoping,
+      `--readonly` mode, and JSONL audit logging.
+  - Smart SSH Diagnostics, Tunnels, Keys & Local VM Auto-Discovery:
+      `vmssh fix <host> --fix`, `vmssh doctor`, `vmssh tunnel`, `vmssh copy-id`,
+      `vmssh sync` (VMware, Docker, VirtualBox, Multipass, UTM, Tailscale).
 
 Zero third-party dependencies — Python 3.8+ standard library only.
 """
@@ -41,6 +29,7 @@ import base64
 import concurrent.futures
 import contextlib
 import difflib
+import fnmatch
 import getpass
 import glob as glob_mod
 import io
@@ -55,6 +44,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import uuid
@@ -62,7 +52,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MACOS = platform.system() == "Darwin"
@@ -5913,6 +5903,7 @@ _AGENT_OS_CACHE: Dict[str, bool] = {}
 AGENT_READONLY_TOOLS: Set[str] = {
     "vm_list",
     "vm_inspect",
+    "vm_wait_ready",
     "vm_read_file",
     "vm_list_dir",
     "vm_grep",
@@ -5921,6 +5912,37 @@ AGENT_READONLY_TOOLS: Set[str] = {
     "vm_tunnel_list",
     "vm_fix",
 }
+
+DEFAULT_SYNC_EXCLUDES: Tuple[str, ...] = (
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".DS_Store",
+    "dist",
+    "build",
+    "*.pyc",
+)
+
+
+def get_host_workspace(cfg: Dict[str, Any], alias: str) -> str:
+    ws_map = (cfg.get("agent") or {}).get("host_workspaces") or {}
+    if isinstance(ws_map, dict):
+        return str(ws_map.get(alias) or ws_map.get(alias.lower()) or "")
+    return ""
+
+
+def set_host_workspace(cfg: Dict[str, Any], alias: str, workspace: str) -> None:
+    agent_cfg = cfg.setdefault("agent", {})
+    ws_map = agent_cfg.setdefault("host_workspaces", {})
+    if workspace:
+        ws_map[alias] = workspace
+    else:
+        ws_map.pop(alias, None)
+    save_config(cfg)
 
 
 def agent_audit_log_path() -> Path:
@@ -6245,7 +6267,7 @@ def agent_exec_on_host(
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         out, out_trunc = _truncate_text(res.stdout or "", max_output_bytes)
         err, err_trunc = _truncate_text(res.stderr or "", max_output_bytes)
-        return {
+        payload: Dict[str, Any] = {
             "ok": res.returncode == 0,
             "host": host.alias,
             "hostname": host.hostname,
@@ -6256,6 +6278,12 @@ def agent_exec_on_host(
             "timed_out": False,
             "truncated": out_trunc or err_trunc,
         }
+        if res.returncode == 255:
+            payload["hint"] = (
+                f"SSH transport error (exit 255). Call `vm_fix(host='{host.alias}', apply_fix=true)` "
+                f"or `vm_wait_ready(host='{host.alias}')` to diagnose and recover."
+            )
+        return payload
     except subprocess.TimeoutExpired as exc:
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         raw_out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
@@ -6427,6 +6455,7 @@ def agent_inspect_host(
         "sudo": kv.get("SUDO", ""),
         "home": kv.get("HOME", ""),
         "cwd": kv.get("PWD", ""),
+        "workspace": get_host_workspace(cfg, host.alias),
         "shell": kv.get("SHELL", "powershell" if detected_win else ""),
         "cpus": kv.get("CPUS", ""),
         "memory": kv.get("MEM", ""),
@@ -7328,6 +7357,742 @@ def agent_fix_host(
     }
 
 
+def agent_wait_ready(
+    host_query: str,
+    cfg: Dict[str, Any],
+    timeout: float = 90.0,
+    sync: bool = True,
+    allow_spec: Optional[str] = None,
+    interval: float = 2.0,
+) -> Dict[str, Any]:
+    """Wait until a VM is booted and accepting real SSH commands (re-syncs local VM IPs if needed)."""
+    t0 = time.monotonic()
+    deadline = t0 + max(1.0, float(timeout))
+    last_err = "Timed out waiting for host"
+    attempts = 0
+
+    while True:
+        attempts += 1
+        host, err = resolve_agent_host(
+            host_query,
+            cfg,
+            allow_spec=allow_spec,
+            include_stopped=True,
+            include_tailscale=True,
+        )
+        if not host:
+            last_err = err
+        elif host.hostname:
+            tcp_ok = True if host.proxy_jump else probe_tcp(host.hostname, host.port, timeout=2.0)
+            if tcp_ok:
+                probe = agent_exec_on_host(
+                    host,
+                    cfg,
+                    "echo VMSSH_READY",
+                    timeout=min(10.0, max(3.0, deadline - time.monotonic())),
+                    non_interactive=False,
+                )
+                if probe["ok"] and "VMSSH_READY" in probe["stdout"]:
+                    return {
+                        "ok": True,
+                        "host": host.alias,
+                        "hostname": host.hostname,
+                        "port": host.port,
+                        "attempts": attempts,
+                        "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                    }
+                last_err = probe["stderr"].strip() or f"SSH probe exited {probe['exit_code']}"
+            else:
+                last_err = f"TCP {host.hostname}:{host.port} not reachable yet"
+        else:
+            last_err = f"Host '{host.alias}' has no IP resolved yet"
+
+        if time.monotonic() >= deadline:
+            return {
+                "ok": False,
+                "host": host.alias if host else host_query,
+                "attempts": attempts,
+                "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                "error": f"Timed out after {timeout}s: {last_err}",
+            }
+
+        if sync and attempts % 3 == 0:
+            try:
+                dyn = discover_dynamic_hosts(cfg, include_stopped=False, probe_ssh=False)
+                if dyn:
+                    sync_ssh_config(dyn, cfg, quiet=True)
+            except Exception:
+                pass
+        time.sleep(min(interval, max(0.2, deadline - time.monotonic())))
+
+
+def _matches_any_exclude(rel_path: str, patterns: Sequence[str]) -> bool:
+    parts = [p for p in Path(rel_path).parts if p not in (".", "")]
+    for pat in patterns:
+        if fnmatch.fnmatch(rel_path, pat):
+            return True
+        if any(fnmatch.fnmatch(part, pat) for part in parts):
+            return True
+    return False
+
+
+def agent_sync_dir(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    local_dir: str,
+    remote_dir: str,
+    direction: str = "push",
+    excludes: Optional[Sequence[str]] = None,
+    timeout: float = 120.0,
+) -> Dict[str, Any]:
+    """Fast filtered directory sync between local disk and a Linux/macOS VM via tar-over-SSH."""
+    t0 = time.monotonic()
+    dir_mode = (direction or "push").lower()
+    if dir_mode not in ("push", "pull"):
+        return {"ok": False, "host": host.alias, "error": f"Invalid direction '{direction}' (expected 'push' or 'pull')."}
+    if not host.hostname:
+        return {"ok": False, "host": host.alias, "error": "Host has no resolved IP/hostname."}
+    if _is_host_windows(host):
+        return {
+            "ok": False,
+            "host": host.alias,
+            "error": "sync_dir uses POSIX tar-over-SSH; use vm_push / vm_pull for Windows VMs.",
+        }
+
+    ex_list = list(excludes) if excludes is not None else list(DEFAULT_SYNC_EXCLUDES)
+    loc = Path(local_dir).expanduser().resolve()
+    rdir = (remote_dir or "").strip() or get_host_workspace(cfg, host.alias) or "/workspace"
+
+    if dir_mode == "push":
+        if not loc.is_dir():
+            return {"ok": False, "host": host.alias, "error": f"Local directory not found: {loc}"}
+        buf = io.BytesIO()
+        file_count = 0
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for root, dirs, files in os.walk(loc):
+                rel_root = Path(root).relative_to(loc)
+                dirs[:] = [
+                    d for d in sorted(dirs)
+                    if not _matches_any_exclude(str((rel_root / d).as_posix()), ex_list)
+                ]
+                for fname in sorted(files):
+                    fpath = Path(root) / fname
+                    rel = (rel_root / fname).as_posix()
+                    if _matches_any_exclude(rel, ex_list):
+                        continue
+                    if fpath.is_symlink():
+                        continue
+                    tf.add(fpath, arcname=rel, recursive=False)
+                    file_count += 1
+        tar_bytes = buf.getvalue()
+        rdir_b64 = base64.b64encode(rdir.encode("utf-8")).decode("ascii")
+        remote_cmd = (
+            f"sh -c 'D=$(printf \"%s\" \"$1\" | (base64 -d 2>/dev/null || base64 -D)); "
+            f"mkdir -p \"$D\" && tar -xzf - -C \"$D\"' _ {rdir_b64}"
+        )
+        ssh_cmd = _build_agent_ssh_cmd(host, cfg)
+        ssh_cmd.append(remote_cmd)
+        try:
+            res = subprocess.run(ssh_cmd, input=tar_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=float(timeout))
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "host": host.alias, "error": f"sync_dir push timed out after {timeout}s"}
+        if res.returncode != 0:
+            return {
+                "ok": False,
+                "host": host.alias,
+                "error": res.stderr.decode("utf-8", errors="replace").strip() or f"tar extract failed (exit {res.returncode})",
+            }
+        return {
+            "ok": True,
+            "host": host.alias,
+            "direction": "push",
+            "local_dir": str(loc),
+            "remote_dir": rdir,
+            "files_synced": file_count,
+            "archive_bytes": len(tar_bytes),
+            "excludes": ex_list,
+            "duration_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        }
+
+    # direction == "pull"
+    loc.mkdir(parents=True, exist_ok=True)
+    rdir_b64 = base64.b64encode(rdir.encode("utf-8")).decode("ascii")
+    ex_flags = " ".join(f"--exclude={shlex.quote(p)}" for p in ex_list)
+    remote_cmd = (
+        f"sh -c 'D=$(printf \"%s\" \"$1\" | (base64 -d 2>/dev/null || base64 -D)); "
+        f"if [ ! -d \"$D\" ]; then echo \"Remote directory not found: $D\" >&2; exit 2; fi; "
+        f"tar -czf - {ex_flags} -C \"$D\" .' _ {rdir_b64}"
+    )
+    ssh_cmd = _build_agent_ssh_cmd(host, cfg)
+    ssh_cmd.append(remote_cmd)
+    try:
+        res = subprocess.run(ssh_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=float(timeout))
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "host": host.alias, "error": f"sync_dir pull timed out after {timeout}s"}
+    if res.returncode != 0:
+        return {
+            "ok": False,
+            "host": host.alias,
+            "error": res.stderr.decode("utf-8", errors="replace").strip() or f"remote tar failed (exit {res.returncode})",
+        }
+    extracted = 0
+    with tarfile.open(fileobj=io.BytesIO(res.stdout), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            # Prevent path traversal outside target local_dir
+            member_path = (loc / member.name).resolve()
+            if not (member_path == loc or loc in member_path.parents):
+                continue
+            if member.issym() or member.islnk():
+                continue
+            tf.extract(member, path=loc)
+            if member.isfile():
+                extracted += 1
+    return {
+        "ok": True,
+        "host": host.alias,
+        "direction": "pull",
+        "local_dir": str(loc),
+        "remote_dir": rdir,
+        "files_synced": extracted,
+        "archive_bytes": len(res.stdout),
+        "excludes": ex_list,
+        "duration_ms": round((time.monotonic() - t0) * 1000.0, 1),
+    }
+
+
+def agent_prep_host(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    workspace: Optional[str] = None,
+    snapshot_name: str = "vmssh-ai-baseline",
+    no_snapshot: bool = False,
+    tag: str = "ai",
+    install_tools: bool = False,
+) -> Dict[str, Any]:
+    """Prepare any existing VM for fast, safe AI agent work (fix SSH, mux, inspect, snapshot, workspace, tag)."""
+    steps: List[Dict[str, Any]] = []
+
+    # 1. Enable fast SSH ControlMaster defaults on POSIX so repeated agent calls are ~10x faster
+    if not IS_WINDOWS and not ssh_defaults_conf_path().is_file():
+        write_ssh_defaults_conf(cfg)
+        steps.append({"step": "ssh_multiplexing", "ok": True, "detail": f"Enabled fast ControlMaster defaults in {ssh_defaults_conf_path()}"})
+    else:
+        steps.append({"step": "ssh_multiplexing", "ok": True, "detail": "Already enabled" if not IS_WINDOWS else "Skipped on Windows"})
+
+    # 2. Verify SSH & auto-fix local issues if needed
+    info = agent_inspect_host(host, cfg, timeout=15.0)
+    if not info["ok"]:
+        fix_res = agent_fix_host(host, cfg, apply_fix=True)
+        steps.append({"step": "ssh_auto_fix", "ok": fix_res["ok"], "detail": "Ran vmssh fix --fix"})
+        info = agent_inspect_host(host, cfg, timeout=15.0)
+
+    if not info["ok"]:
+        return {
+            "ok": False,
+            "host": host.alias,
+            "error": info.get("error", "Could not connect to VM over SSH."),
+            "hint": f"Ensure SSH is enabled on '{host.alias}' (try `vmssh bootstrap {host.alias}` or `vmssh fix {host.alias}`).",
+            "steps": steps,
+        }
+    steps.append({"step": "inspect", "ok": True, "detail": f"{info['os']} ({info['distro'] or info['arch']}), user={info['user']}, sudo={info['sudo']}"})
+
+    # 3. Optional baseline VMware safety snapshot
+    snap_created = ""
+    if host.vmx_path and not no_snapshot:
+        snap_res = agent_power_action(host, cfg, action="snapshot", snapshot_name=snapshot_name)
+        if snap_res["ok"]:
+            snap_created = snap_res.get("snapshot_name", snapshot_name)
+            steps.append({"step": "snapshot", "ok": True, "detail": f"Created VMware checkpoint '{snap_created}'"})
+        else:
+            steps.append({"step": "snapshot", "ok": False, "detail": snap_res.get("error", "Snapshot failed")})
+
+    # 4. Optional install of common AI agent CLI tools on Linux
+    if install_tools and not info.get("is_windows"):
+        inst_script = (
+            "SU=''; [ \"$(id -u)\" -eq 0 ] || { command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null && SU='sudo -n'; }; "
+            "if command -v apt-get >/dev/null 2>&1; then "
+            "  DEBIAN_FRONTEND=noninteractive $SU apt-get update -qq && "
+            "  DEBIAN_FRONTEND=noninteractive $SU apt-get install -y -qq git curl jq tmux ripgrep python3 >/dev/null 2>&1 || true; "
+            "elif command -v dnf >/dev/null 2>&1; then "
+            "  $SU dnf install -y -q git curl jq tmux ripgrep python3 >/dev/null 2>&1 || true; "
+            "elif command -v apk >/dev/null 2>&1; then "
+            "  $SU apk add --no-cache git curl jq tmux ripgrep python3 >/dev/null 2>&1 || true; "
+            "fi"
+        )
+        t_res = agent_exec_on_host(host, cfg, inst_script, timeout=180.0)
+        steps.append({"step": "install_tools", "ok": t_res["ok"], "detail": "Installed agent essentials (git, curl, jq, tmux, ripgrep, python3)" if t_res["ok"] else t_res["stderr"]})
+        info = agent_inspect_host(host, cfg, timeout=15.0)
+
+    # 5. Create & save default workspace if specified
+    ws_saved = get_host_workspace(cfg, host.alias)
+    if workspace:
+        if info.get("is_windows"):
+            mk_res = agent_exec_on_host(host, cfg, f"New-Item -ItemType Directory -Force -Path {_ps_quote(workspace)} | Out-Null", shell="powershell")
+        else:
+            mk_res = agent_exec_on_host(host, cfg, f"mkdir -p {shlex.quote(workspace)}")
+        if mk_res["ok"]:
+            set_host_workspace(cfg, host.alias, workspace)
+            ws_saved = workspace
+            steps.append({"step": "workspace", "ok": True, "detail": f"Workspace ready: {workspace}"})
+        else:
+            steps.append({"step": "workspace", "ok": False, "detail": mk_res["stderr"]})
+
+    # 6. Tag host (default `@ai`) for clean `--hosts @ai` allowlist scoping
+    clean_tag = tag.lstrip("@").strip().lower() if tag else ""
+    if clean_tag:
+        tag_store = cfg.setdefault("host_tags", {})
+        cur_tags = list(dict.fromkeys([t.lower() for t in (tag_store.get(host.alias) or host.tags)]))
+        if clean_tag not in cur_tags:
+            cur_tags.append(clean_tag)
+            tag_store[host.alias] = cur_tags
+            if host.alias in cfg.get("hosts", {}):
+                cfg["hosts"][host.alias]["tags"] = cur_tags
+                write_managed_hosts_conf(cfg)
+            save_config(cfg)
+        steps.append({"step": "tag", "ok": True, "detail": f"Tagged @{clean_tag} (scope agents with `--hosts @{clean_tag}`)"})
+
+    info["workspace"] = ws_saved
+    return {
+        "ok": True,
+        "host": host.alias,
+        "hostname": host.hostname or "",
+        "inspect": info,
+        "snapshot": snap_created,
+        "workspace": ws_saved,
+        "tag": clean_tag,
+        "steps": steps,
+    }
+
+
+# --- 1-Command Isolated AI VM Sandboxes (`vmssh sandbox create|ls|rm`) ---
+
+
+def _pick_free_local_port(start: int = 2222, end: int = 2299) -> int:
+    for port in range(start, end + 1):
+        if not is_local_port_in_use("127.0.0.1", port):
+            return port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _build_docker_sandbox_init_script(pubkey: str, workspace: str = "/workspace") -> str:
+    pub_b64 = base64.b64encode(pubkey.strip().encode("utf-8")).decode("ascii")
+    return (
+        "set -e\n"
+        "if ! command -v sshd >/dev/null 2>&1; then\n"
+        "  if command -v apt-get >/dev/null 2>&1; then\n"
+        "    export DEBIAN_FRONTEND=noninteractive\n"
+        "    apt-get update -qq && apt-get install -y -qq openssh-server git curl jq python3 ca-certificates >/dev/null\n"
+        "  elif command -v apk >/dev/null 2>&1; then\n"
+        "    apk add --no-cache openssh git curl jq python3 bash >/dev/null\n"
+        "  elif command -v dnf >/dev/null 2>&1; then\n"
+        "    dnf install -y -q openssh-server git curl jq python3 >/dev/null\n"
+        "  fi\n"
+        "fi\n"
+        "mkdir -p /run/sshd /var/run/sshd /root/.ssh " + shlex.quote(workspace) + "\n"
+        "chmod 700 /root/.ssh\n"
+        f"printf '%s' {pub_b64} | base64 -d > /root/.ssh/authorized_keys\n"
+        "chmod 600 /root/.ssh/authorized_keys\n"
+        "ssh-keygen -A >/dev/null 2>&1 || true\n"
+        "sed -i 's/^#*PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config 2>/dev/null || true\n"
+        "grep -q '^PermitRootLogin' /etc/ssh/sshd_config 2>/dev/null || echo 'PermitRootLogin prohibit-password' >> /etc/ssh/sshd_config\n"
+        "grep -q '^PubkeyAuthentication' /etc/ssh/sshd_config 2>/dev/null || echo 'PubkeyAuthentication yes' >> /etc/ssh/sshd_config\n"
+        "exec /usr/sbin/sshd -D -e\n"
+    )
+
+
+def _build_multipass_cloud_init(pubkey: str, workspace: str = "/workspace") -> str:
+    pk = pubkey.strip()
+    return (
+        "#cloud-config\n"
+        "ssh_authorized_keys:\n"
+        f"  - {pk}\n"
+        "package_update: true\n"
+        "packages:\n"
+        "  - git\n"
+        "  - curl\n"
+        "  - jq\n"
+        "  - tmux\n"
+        "  - ripgrep\n"
+        "  - python3\n"
+        "runcmd:\n"
+        f"  - mkdir -p {shlex.quote(workspace)}\n"
+        f"  - chown ubuntu:ubuntu {shlex.quote(workspace)}\n"
+    )
+
+
+def sandbox_list(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    sb_map = (cfg.get("agent") or {}).get("sandboxes") or {}
+    items: List[Dict[str, Any]] = []
+    for alias, meta in sorted(sb_map.items()):
+        if not isinstance(meta, dict):
+            continue
+        host = str(meta.get("hostname") or "")
+        port = int(meta.get("port") or 22)
+        alive = probe_tcp(host, port, timeout=0.6) if host else False
+        items.append({
+            "alias": alias,
+            "driver": meta.get("driver", ""),
+            "container_or_vm": meta.get("resource_name", ""),
+            "image": meta.get("image", ""),
+            "hostname": host,
+            "port": port,
+            "user": meta.get("user", ""),
+            "workspace": meta.get("workspace", "/workspace"),
+            "mount": meta.get("mount", ""),
+            "ssh_open": alive,
+        })
+    return items
+
+
+def sandbox_create(
+    cfg: Dict[str, Any],
+    name: str = "ai-sandbox",
+    driver: str = "auto",
+    image: str = "",
+    cpus: int = 2,
+    memory: str = "2G",
+    disk: str = "10G",
+    port: Optional[int] = None,
+    workspace: str = "/workspace",
+    mount: Optional[str] = None,
+    tag: str = "ai",
+) -> Dict[str, Any]:
+    """Create a fresh, SSH-ready isolated Linux VM/container sandbox specifically for AI agents."""
+    alias = sanitize_alias(name or "ai-sandbox")
+    mp_bin = shutil.which("multipass")
+    docker_bin = shutil.which("docker")
+
+    chosen = (driver or "auto").lower()
+    if chosen == "auto":
+        if mp_bin:
+            chosen = "multipass"
+        elif docker_bin:
+            chosen = "docker"
+        else:
+            return {
+                "ok": False,
+                "error": "Neither `multipass` nor `docker` was found on PATH. Install Docker or Multipass (or prep an existing VM with `vmssh agent prep <host>`).",
+            }
+    elif chosen == "multipass" and not mp_bin:
+        return {"ok": False, "error": "`multipass` not found on PATH."}
+    elif chosen == "docker" and not docker_bin:
+        return {"ok": False, "error": "`docker` not found on PATH."}
+
+    key_path = ensure_ssh_key(Path(cfg.get("identity_file") or default_key_path()).expanduser())
+    ensure_ssh_config_include()
+    pubkey = Path(f"{key_path}.pub").read_text(encoding="utf-8").strip()
+    clean_tag = tag.lstrip("@").strip().lower() if tag else "ai"
+    tags_list = list(dict.fromkeys([clean_tag, "sandbox"]))
+
+    if chosen == "multipass":
+        img = image or "24.04"
+        ci_yaml = _build_multipass_cloud_init(pubkey, workspace=workspace)
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as tf:
+            tf.write(ci_yaml)
+            ci_path = Path(tf.name)
+        try:
+            cmd = [
+                str(mp_bin), "launch", img,
+                "--name", alias,
+                "--cpus", str(cpus),
+                "--memory", str(memory),
+                "--disk", str(disk),
+                "--cloud-init", str(ci_path),
+            ]
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
+            if res.returncode != 0:
+                return {"ok": False, "driver": "multipass", "error": res.stderr.strip() or res.stdout.strip() or "multipass launch failed"}
+        finally:
+            try:
+                ci_path.unlink()
+            except OSError:
+                pass
+
+        if mount:
+            mp_src = str(Path(mount).expanduser().resolve())
+            subprocess.run([str(mp_bin), "mount", mp_src, f"{alias}:{workspace}"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+
+        info_res = subprocess.run([str(mp_bin), "info", alias, "--format", "json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=20)
+        ip_addr = ""
+        if info_res.returncode == 0:
+            try:
+                info_j = json.loads(info_res.stdout)
+                ips = (info_j.get("info", {}).get(alias) or {}).get("ipv4") or []
+                if ips:
+                    ip_addr = str(ips[0])
+            except Exception:
+                pass
+        if not ip_addr:
+            return {"ok": False, "driver": "multipass", "error": f"Sandbox '{alias}' launched, but no IPv4 address was reported."}
+
+        cfg.setdefault("hosts", {})[alias] = {
+            "hostname": ip_addr,
+            "user": "ubuntu",
+            "port": 22,
+            "identity_file": str(key_path),
+            "identities_only": True,
+            "tags": tags_list,
+            "description": f"AI VM sandbox (multipass {img})",
+        }
+        cfg.setdefault("host_tags", {})[alias] = tags_list
+        cfg.setdefault("agent", {}).setdefault("sandboxes", {})[alias] = {
+            "driver": "multipass",
+            "resource_name": alias,
+            "image": img,
+            "hostname": ip_addr,
+            "port": 22,
+            "user": "ubuntu",
+            "workspace": workspace,
+            "mount": str(Path(mount).expanduser().resolve()) if mount else "",
+        }
+        set_host_workspace(cfg, alias, workspace)
+        write_managed_hosts_conf(cfg)
+        return {
+            "ok": True,
+            "alias": alias,
+            "driver": "multipass",
+            "image": img,
+            "hostname": ip_addr,
+            "port": 22,
+            "user": "ubuntu",
+            "workspace": workspace,
+            "tags": tags_list,
+        }
+
+    # Driver: Docker
+    img = image or "ubuntu:24.04"
+    host_port = int(port) if port else _pick_free_local_port(2222, 2299)
+    cname = f"vmssh-sb-{alias}"
+    init_script = _build_docker_sandbox_init_script(pubkey, workspace=workspace)
+    cmd = [
+        str(docker_bin), "run", "-d",
+        "--name", cname,
+        "--hostname", alias,
+        "--label", "vmssh.sandbox=true",
+        "--label", f"vmssh.alias={alias}",
+        "-p", f"127.0.0.1:{host_port}:22",
+    ]
+    if mount:
+        cmd.extend(["-v", f"{Path(mount).expanduser().resolve()}:{workspace}"])
+    cmd.extend([img, "sh", "-c", init_script])
+
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+    if res.returncode != 0:
+        return {"ok": False, "driver": "docker", "error": res.stderr.strip() or res.stdout.strip() or "docker run failed"}
+
+    # Clear any stale known_hosts entry for 127.0.0.1:<host_port>
+    for kh in (ssh_system_known_hosts_path(), ssh_known_hosts_path()):
+        if kh.is_file():
+            remove_known_hosts_entries(kh, [f"[127.0.0.1]:{host_port}"])
+
+    cfg.setdefault("hosts", {})[alias] = {
+        "hostname": "127.0.0.1",
+        "user": "root",
+        "port": host_port,
+        "identity_file": str(key_path),
+        "identities_only": True,
+        "tags": tags_list,
+        "description": f"AI Linux sandbox (docker {img})",
+    }
+    cfg.setdefault("host_tags", {})[alias] = tags_list
+    cfg.setdefault("agent", {}).setdefault("sandboxes", {})[alias] = {
+        "driver": "docker",
+        "resource_name": cname,
+        "image": img,
+        "hostname": "127.0.0.1",
+        "port": host_port,
+        "user": "root",
+        "workspace": workspace,
+        "mount": str(Path(mount).expanduser().resolve()) if mount else "",
+    }
+    set_host_workspace(cfg, alias, workspace)
+    write_managed_hosts_conf(cfg)
+
+    # Wait briefly for sshd inside the container to boot and emit an SSH banner
+    ready_ok = False
+    deadline = time.monotonic() + 60.0
+    while time.monotonic() < deadline:
+        ok, _, banner, _ = probe_ssh_endpoint("127.0.0.1", host_port, timeout=1.5, grab_banner=True)
+        if ok and banner.startswith("SSH-"):
+            ready_ok = True
+            break
+        time.sleep(1.5)
+
+    return {
+        "ok": True,
+        "alias": alias,
+        "driver": "docker",
+        "container": cname,
+        "image": img,
+        "hostname": "127.0.0.1",
+        "port": host_port,
+        "user": "root",
+        "workspace": workspace,
+        "tags": tags_list,
+        "ssh_ready": ready_ok,
+    }
+
+
+def sandbox_remove(cfg: Dict[str, Any], name: str) -> Dict[str, Any]:
+    alias = sanitize_alias(name)
+    sb_map = cfg.setdefault("agent", {}).setdefault("sandboxes", {})
+    meta = sb_map.get(alias) or sb_map.get(name)
+    if not isinstance(meta, dict):
+        return {"ok": False, "alias": alias, "error": f"No managed AI sandbox named '{name}'."}
+
+    driver = str(meta.get("driver") or "")
+    rname = str(meta.get("resource_name") or alias)
+    port = int(meta.get("port") or 22)
+    host = str(meta.get("hostname") or "")
+
+    if driver == "docker":
+        docker_bin = shutil.which("docker")
+        if docker_bin:
+            subprocess.run([docker_bin, "rm", "-f", rname], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+    elif driver == "multipass":
+        mp_bin = shutil.which("multipass")
+        if mp_bin:
+            subprocess.run([mp_bin, "delete", "--purge", rname], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
+
+    sb_map.pop(alias, None)
+    sb_map.pop(name, None)
+    cfg.get("hosts", {}).pop(alias, None)
+    cfg.get("host_tags", {}).pop(alias, None)
+    (cfg.get("agent") or {}).get("host_workspaces", {}).pop(alias, None)
+    save_config(cfg)
+    write_managed_hosts_conf(cfg)
+
+    if host:
+        pat = f"[{host}]:{port}" if port != 22 else host
+        for kh in (ssh_system_known_hosts_path(), ssh_known_hosts_path()):
+            if kh.is_file():
+                remove_known_hosts_entries(kh, [pat])
+
+    return {"ok": True, "alias": alias, "driver": driver, "removed": rname}
+
+
+def cmd_wait(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    res = agent_wait_ready(args.target, cfg, timeout=args.timeout, sync=not args.no_sync)
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 1
+    if res["ok"]:
+        log_ok(f"Host '{res['host']}' ({res['hostname']}:{res['port']}) is SSH-ready ({res['elapsed_ms']:.0f}ms, {res['attempts']} check(s)).")
+        return 0
+    log_fail(res.get("error", "Timed out waiting for host."))
+    return 1
+
+
+def cmd_sync_dir(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    if ":" not in args.remote:
+        log_fail("Remote spec must be <host>:<remote-dir>, e.g. `vmssh sync-dir ./app ub22:/workspace/app`")
+        return 2
+    alias_q, rdir = args.remote.split(":", 1)
+    host, err = resolve_agent_host(alias_q, cfg, include_tailscale=True)
+    if not host:
+        if args.json:
+            print(json.dumps({"ok": False, "error": err}, indent=2))
+        else:
+            log_fail(err)
+        return 1
+    excludes = list(DEFAULT_SYNC_EXCLUDES) + list(args.exclude or []) if not args.no_default_excludes else list(args.exclude or [])
+    res = agent_sync_dir(
+        host,
+        cfg,
+        local_dir=args.local_dir,
+        remote_dir=rdir,
+        direction="pull" if args.pull else "push",
+        excludes=excludes,
+        timeout=args.timeout,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 1
+    if not res["ok"]:
+        log_fail(res.get("error", "Directory sync failed."))
+        return 1
+    arrow = "<-" if args.pull else "->"
+    log_ok(f"Synced {res['files_synced']} file(s) ({res['archive_bytes']} bytes) {args.local_dir} {arrow} {host.alias}:{rdir} in {res['duration_ms']:.0f}ms")
+    return 0
+
+
+def cmd_sandbox(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    action = getattr(args, "sandbox_action", "ls") or "ls"
+    if action in ("ls", "list"):
+        items = sandbox_list(cfg)
+        if args.json:
+            print(json.dumps({"ok": True, "sandboxes": items}, indent=2))
+            return 0
+        if not items:
+            log_info("No AI sandboxes yet. Create one in 1 command: `vmssh sandbox create ai-box`")
+            return 0
+        headers = ["ALIAS", "DRIVER", "IMAGE", "ENDPOINT", "WORKSPACE", "SSH"]
+        rows = [
+            [
+                i["alias"],
+                i["driver"],
+                i["image"],
+                f"{i['user']}@{i['hostname']}:{i['port']}",
+                i["workspace"],
+                c_green("READY") if i["ssh_open"] else c_red("DOWN"),
+            ]
+            for i in items
+        ]
+        print_table(headers, rows)
+        return 0
+
+    if action == "create":
+        sb_name = getattr(args, "name", None) or "ai-sandbox"
+        if not args.json:
+            log_info(f"Creating isolated AI sandbox '{sb_name}' (driver: {args.driver}) ...")
+        res = sandbox_create(
+            cfg,
+            name=sb_name,
+            driver=args.driver,
+            image=args.image or "",
+            cpus=args.cpus,
+            memory=args.memory,
+            disk=args.disk,
+            port=args.port,
+            workspace=args.workspace or "/workspace",
+            mount=args.mount,
+            tag=args.tag or "ai",
+        )
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0 if res["ok"] else 1
+        if not res["ok"]:
+            log_fail(res.get("error", "Sandbox creation failed."))
+            return 1
+        log_ok(
+            f"AI sandbox '{res['alias']}' is ready! "
+            f"({res['driver']} {res['image']} -> {res['user']}@{res['hostname']}:{res['port']}, workspace: {res['workspace']})"
+        )
+        log_info(f"Connect your AI agent(s): `vmssh agent setup --hosts @{args.tag or 'ai'}`")
+        log_info(f"Or shell in directly:     `vmssh {res['alias']}`")
+        return 0
+
+    if action in ("rm", "remove", "delete", "destroy"):
+        sb_name = getattr(args, "name", None) or ""
+        if not sb_name:
+            log_fail("Specify a sandbox name to remove: `vmssh sandbox rm <name>`")
+            return 2
+        res = sandbox_remove(cfg, sb_name)
+        if args.json:
+            print(json.dumps(res, indent=2))
+            return 0 if res["ok"] else 1
+        if not res["ok"]:
+            log_fail(res.get("error", "Failed to remove sandbox."))
+            return 1
+        log_ok(f"Destroyed AI sandbox '{res['alias']}' ({res['driver']}).")
+        return 0
+
+    log_fail(f"Unknown sandbox action '{action}'.")
+    return 2
+
+
 # --- CLI Commands for Working in VMs (`inspect`, `read`, `write`, `edit`, `bg`) ---
 
 
@@ -7553,23 +8318,25 @@ description: Connect to and work inside local or remote VMs (VMware, Docker, Vir
 
 # Working Inside VMs with `vmssh`
 
-Use `vmssh` to discover VMs, inspect their OS/tooling, execute non-interactive commands, read/edit files safely, manage background jobs, open port forwards, and create VMware safety snapshots.
+Use `vmssh` to spin up isolated AI sandboxes, prepare VMs for agent use, inspect OS/tooling, execute non-interactive commands, read/edit files safely, sync project directories, manage background jobs, open port forwards, and create VMware safety snapshots.
 
 ## Preferred Workflow
 
 1. **Discover & Orient First**
    - Call `vm_list` (CLI: `vmssh ls --json`) to see available VMs and aliases. If a newly booted local VM is missing, call `vm_sync` (CLI: `vmssh sync`).
-   - Call `vm_inspect` (CLI: `vmssh inspect <host> --json`) **once** before doing work. This returns OS/distro, user, sudo access, hardware, CWD, and installed tools in a single round-trip.
+   - Call `vm_inspect` (CLI: `vmssh inspect <host> --json`) **once** before doing work. This returns OS/distro, user, sudo access, hardware, saved `workspace`, CWD, and installed tools in a single round-trip.
 
 2. **Take a Safety Snapshot Before Risky Changes (VMware)**
    - If `can_snapshot` is true and you are about to modify firewall rules, SSH config, packages, or system files, create a checkpoint first:
      - MCP: `vm_power(host="<vm>", action="snapshot", snapshot_name="before-agent")`
      - CLI: `vmssh power <vm> snapshot before-agent`
+   - After booting, rebooting, or reverting a VM, wait cleanly with `vm_wait_ready(host="<vm>")` (CLI: `vmssh wait <vm>`) instead of polling `vm_exec`.
 
-3. **Prefer Structured File Tools Over Shell Quoting**
+3. **Prefer Structured File & Directory Sync Tools Over Shell Quoting**
    - Read files with `vm_read_file` (CLI: `vmssh read <host>:<path> --start 1 --end 200 --json`).
    - Edit existing files with `vm_edit_file` (CLI: `vmssh edit <host>:<path> --find ... --replace ... --json`) — it verifies exact matches, creates a `.bak` backup, and returns a unified diff. Avoid brittle `sed` one-liners.
    - Create or overwrite files with `vm_write_file` (CLI: `vmssh write <host>:<path> --from-file ...`) — streams UTF-8 safely with zero escaping bugs.
+   - Sync whole project directories cleanly (skipping `.git`, `node_modules`, `__pycache__`, `.venv`) with `vm_sync_dir` (CLI: `vmssh sync-dir ./app <host>:/workspace/app`).
    - Explore directories and code with `vm_list_dir` and `vm_grep`.
 
 4. **Run Non-Interactive Commands**
@@ -7579,11 +8346,11 @@ Use `vmssh` to discover VMs, inspect their OS/tooling, execute non-interactive c
 
 5. **Expose Services & Transfer Files**
    - Forward VM ports to localhost with `vm_tunnel_start` (CLI: `vmssh tunnel <host> <local>:<remote> -d`).
-   - Copy binary files or whole directories with `vm_push` / `vm_pull` (CLI: `vmssh push` / `vmssh pull`).
+   - Copy individual binaries or archives with `vm_push` / `vm_pull` (CLI: `vmssh push` / `vmssh pull`).
 
 6. **Recover Automatically If SSH Breaks**
    - If a connection fails (e.g., host key changed after snapshot revert, stale key, permission error), run `vm_fix(host="<vm>", apply_fix=true)` (CLI: `vmssh fix <vm> --fix`).
-   - Never break your own SSH access when hardening a VM: validate `sshd -t` before restarting `sshd`, and keep port 22 (or the active SSH port) allowed in firewall rules.
+   - Never break your own SSH access when modifying a VM: validate `sshd -t` before restarting `sshd`, and keep port 22 (or the active SSH port) allowed in firewall rules.
 """
 
 
@@ -7958,6 +8725,36 @@ def _mcp_tool_definitions(readonly: bool = False) -> List[Dict[str, Any]]:
             },
             "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
         },
+        {
+            "name": "vm_wait_ready",
+            "description": "Wait until a VM is booted and accepting SSH commands (auto-resyncs local VM IPs if DHCP changed). Use after starting, rebooting, or reverting a VM.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "VM alias or host name."},
+                    "timeout": {"type": "number", "description": "Maximum seconds to wait (default 90)."},
+                    "sync": {"type": "boolean", "description": "Re-discover local VM IPs while waiting (default true)."},
+                },
+                "required": ["host"],
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        },
+        {
+            "name": "vm_sync_dir",
+            "description": "Fast filtered directory sync between local disk and a Linux/macOS VM via tar-over-SSH (automatically skips .git, node_modules, __pycache__, .venv, dist, build).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "VM alias or host name."},
+                    "local_dir": {"type": "string", "description": "Local directory path."},
+                    "remote_dir": {"type": "string", "description": "Remote directory path inside the VM (defaults to saved host workspace or /workspace)."},
+                    "direction": {"type": "string", "enum": ["push", "pull"], "description": "Sync direction: 'push' (local -> VM) or 'pull' (VM -> local). Default 'push'."},
+                    "excludes": {"type": "array", "items": {"type": "string"}, "description": "Optional list of glob patterns to exclude (defaults to .git, node_modules, __pycache__, .venv, dist, build)."},
+                },
+                "required": ["host", "local_dir"],
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True},
+        },
     ]
     if readonly:
         return [t for t in all_tools if t["name"] in AGENT_READONLY_TOOLS]
@@ -8103,12 +8900,23 @@ class VmsshMCPServer:
         if name == "vm_tunnel_stop":
             return agent_tunnel_stop(str(args.get("name") or ""))
 
+        if name == "vm_wait_ready":
+            return agent_wait_ready(
+                str(args.get("host") or ""),
+                self.cfg,
+                timeout=float(args.get("timeout") or 90.0),
+                sync=bool(args.get("sync", True)),
+                allow_spec=self.allow_hosts,
+            )
+
         # Tools that operate on a target host
         host_q = str(args.get("host") or "")
         include_stopped = name == "vm_power"
         host, err = self._resolve_host(host_q, include_stopped=include_stopped)
         if not host:
             return {"ok": False, "host": host_q, "error": err}
+
+        default_ws = get_host_workspace(self.cfg, host.alias) or None
 
         if name == "vm_inspect":
             return agent_inspect_host(host, self.cfg, timeout=float(args.get("timeout") or 15.0))
@@ -8123,7 +8931,7 @@ class VmsshMCPServer:
                 host,
                 self.cfg,
                 command=command,
-                cwd=args.get("cwd"),
+                cwd=args.get("cwd") or default_ws,
                 env=env_map,
                 stdin_data=args.get("stdin"),
                 timeout=float(args.get("timeout") or 60.0),
@@ -8173,7 +8981,7 @@ class VmsshMCPServer:
             return agent_list_dir(
                 host,
                 self.cfg,
-                path=str(args.get("path") or "."),
+                path=str(args.get("path") or default_ws or "."),
                 max_depth=int(args.get("max_depth") or 2),
                 max_entries=int(args.get("max_entries") or 200),
             )
@@ -8183,10 +8991,22 @@ class VmsshMCPServer:
                 host,
                 self.cfg,
                 pattern=str(args.get("pattern") or ""),
-                path=str(args.get("path") or "."),
+                path=str(args.get("path") or default_ws or "."),
                 glob=args.get("glob"),
                 case_sensitive=bool(args.get("case_sensitive", True)),
                 max_results=int(args.get("max_results") or 100),
+            )
+
+        if name == "vm_sync_dir":
+            ex = args.get("excludes")
+            ex_list = [str(x) for x in ex] if isinstance(ex, list) else None
+            return agent_sync_dir(
+                host,
+                self.cfg,
+                local_dir=str(args.get("local_dir") or ""),
+                remote_dir=str(args.get("remote_dir") or default_ws or "/workspace"),
+                direction=str(args.get("direction") or "push"),
+                excludes=ex_list,
             )
 
         if name == "vm_push":
@@ -8211,7 +9031,7 @@ class VmsshMCPServer:
                 host,
                 self.cfg,
                 command=str(args.get("command") or ""),
-                cwd=args.get("cwd"),
+                cwd=args.get("cwd") or default_ws,
                 job_id=args.get("job_id"),
             )
 
@@ -8835,6 +9655,45 @@ def cmd_agent(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     if action == "mcp":
         return cmd_mcp(args, cfg)
 
+    if action in ("prep", "prepare", "ready"):
+        target = getattr(args, "client", None) or ""
+        if not target:
+            log_fail("Specify a VM/host alias to prepare: `vmssh agent prep <host>`")
+            return 2
+        host_obj, err = resolve_agent_host(target, cfg, include_stopped=False, include_tailscale=True)
+        if not host_obj:
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "error": err}, indent=2))
+            else:
+                log_fail(err)
+            return 1
+        res = agent_prep_host(
+            host_obj,
+            cfg,
+            workspace=getattr(args, "workspace", None),
+            snapshot_name=getattr(args, "snapshot", None) or "vmssh-ai-baseline",
+            no_snapshot=bool(getattr(args, "no_snapshot", False)),
+            tag=getattr(args, "tag", "ai") or "ai",
+            install_tools=bool(getattr(args, "install_tools", False)),
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(res, indent=2))
+            return 0 if res["ok"] else 1
+        if not res["ok"]:
+            log_fail(res.get("error", f"Failed to prepare '{host_obj.alias}'."))
+            if res.get("hint"):
+                log_info(res["hint"])
+            return 1
+        print(c_bold(f"AI VM Ready: {res['host']}") + f" ({res['hostname']})")
+        for st in res.get("steps", []):
+            badge = c_green("[ OK ]") if st["ok"] else c_yellow("[WARN]")
+            print(f"  {badge} {st['step']}: {st['detail']}")
+        print()
+        tag_s = f"@{res['tag']}" if res.get("tag") else res["host"]
+        log_info(f"Connect your AI agent(s) scoped to this VM: `vmssh agent setup --hosts {tag_s}`")
+        log_info(f"Generate a copy-paste handoff prompt:       `vmssh agent prompt {res['host']}`")
+        return 0
+
     if action in ("setup", "connect", "install"):
         client = (getattr(args, "client", None) or "auto").strip().lower()
         server_name = sanitize_alias(getattr(args, "name", None) or "vmssh")
@@ -8873,7 +9732,7 @@ def cmd_agent(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             save_config(cfg)
 
         if getattr(args, "defaults", False) and not dry_run:
-            write_defaults_conf()
+            write_ssh_defaults_conf(cfg)
             log_ok("Installed fast SSH multiplexing & keepalive defaults (~/.ssh/config.d/zz-vmssh-defaults.conf).")
 
         configured_results: List[Dict[str, Any]] = []
@@ -9083,6 +9942,7 @@ KNOWN_SUBCOMMANDS = {
     "copy-id", "key", "keys",
     "exec", "run", "push", "pull", "cp",
     "inspect", "read", "write", "edit", "bg",
+    "wait", "sync-dir", "sandbox", "sb",
     "mcp", "agent",
     "alias", "bootstrap", "power", "forget",
     "tailscale", "ts",
@@ -9094,20 +9954,22 @@ TUNNEL_ACTIONS = {"local", "remote", "socks", "ls", "list", "status", "stop", "l
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="vmssh",
-        description="General-purpose SSH toolkit, troubleshooter, tunnel manager, AI agent VM bridge (MCP), and local VM/container auto-discovery CLI.",
+        description="AI VM setup, built-in zero-dependency MCP server, and cross-platform SSH toolkit.",
         epilog=(
-            "Common workflows:\n"
-            "  vmssh                                 Interactive fuzzy picker across all SSH hosts & local VMs\n"
-            "  vmssh <host> [--reconnect] [--tmux]   Connect to any host (with optional auto-reconnect / tmux)\n"
-            "  vmssh agent setup                     Connect Claude/Cursor/Codex/Gemini/VS Code/Antigravity to VMs via MCP\n"
-            "  vmssh mcp [--hosts source:vmware]     Run built-in zero-dependency MCP stdio server for AI agents\n"
-            "  vmssh inspect <host> --json           Single-call OS/user/sudo/tools snapshot of a VM\n"
+            "AI VM Setup & Usage workflows:\n"
+            "  vmssh sandbox create ai-box           Spin up an isolated SSH-ready AI Linux VM/sandbox (Multipass/Docker)\n"
+            "  vmssh agent prep <host>               Prepare any existing VM for AI (fix SSH, mux, snapshot, workspace, @ai)\n"
+            "  vmssh agent setup [--hosts @ai]       Wire Claude/Cursor/Codex/Windsurf/VS Code/Gemini/Antigravity via MCP\n"
+            "  vmssh mcp [--hosts @ai] [--readonly]  Run built-in zero-dependency MCP stdio server (22 VM tools)\n"
+            "  vmssh inspect <host> --json           Single-call OS/user/sudo/workspace/tools snapshot of a VM\n"
             "  vmssh exec <host> --json -- <cmd>     Run non-interactive commands with structured JSON output\n"
-            "  vmssh edit <host>:/path --find A --replace B  Safe exact-match remote file edit with diff\n"
+            "  vmssh edit <host>:/path --find A --replace B  Safe exact-match remote file edit with unified diff\n"
+            "  vmssh sync-dir ./app <host>:/workspace Fast filtered directory sync over SSH (skips .git/node_modules)\n"
+            "  vmssh wait <host>                     Wait until a booting/reverted VM accepts SSH commands\n"
+            "\nGeneral SSH & VM workflows:\n"
+            "  vmssh                                 Interactive fuzzy picker across all SSH hosts & local VMs\n"
             "  vmssh fix <host> [--fix]              Diagnose broken SSH (ssh -vvv parser) & auto-fix local issues\n"
-            "  vmssh fix --defaults                  Install resilient keepalive / keychain / ControlMaster defaults\n"
-            "  vmssh add prod ubuntu@1.2.3.4 -t web  Add a clean managed host to ~/.ssh/config.d/vmssh-hosts.conf\n"
-            "  vmssh tunnel prod 15432:5432 -d       Start a background auto-reconnecting port forward\n"
+            "  vmssh tunnel <host> 15432:5432 -d     Start a background auto-reconnecting port forward\n"
             "  vmssh tailscale                       Install Tailscale, start daemon, log in cleanly, and sync peers\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -9296,24 +10158,61 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--audit-log", help="Custom JSONL audit log path (default: ~/.config/vmssh/agent-audit.jsonl)")
     sp.add_argument("--no-audit", action="store_true", help="Disable agent tool call audit logging")
 
-    # agent (1-command agent client onboarding, skill, prompt, audit, status)
-    sp = sub.add_parser("agent", help="Connect AI agents to your VMs (MCP setup, status, handoff prompt, skill, audit)")
+    # wait
+    sp = sub.add_parser("wait", help="Wait until a VM is booted and accepting real SSH commands")
+    sp.add_argument("target", help="Host alias")
+    sp.add_argument("--timeout", type=float, default=90.0, help="Max seconds to wait (default: 90)")
+    sp.add_argument("--no-sync", action="store_true", help="Do not re-discover local VM IPs while waiting")
+    sp.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    # sync-dir
+    sp = sub.add_parser("sync-dir", help="Fast filtered directory sync over SSH (skips .git, node_modules, __pycache__, .venv)")
+    sp.add_argument("local_dir", help="Local directory path")
+    sp.add_argument("remote", help="Remote target as <host>:<remote-dir>")
+    sp.add_argument("--pull", action="store_true", help="Sync from VM -> local instead of local -> VM")
+    sp.add_argument("--exclude", action="append", help="Extra glob pattern to exclude (repeatable)")
+    sp.add_argument("--no-default-excludes", action="store_true", help="Do not apply default excludes (.git, node_modules, etc.)")
+    sp.add_argument("--timeout", type=float, default=120.0, help="Sync timeout in seconds (default: 120)")
+    sp.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    # sandbox / sb (1-command isolated AI VM sandboxes via Multipass or Docker)
+    sp = sub.add_parser("sandbox", aliases=["sb"], help="Create, list, or destroy isolated SSH-ready AI VM sandboxes (Multipass / Docker)")
+    sp.add_argument("sandbox_action", nargs="?", default="ls", choices=["create", "ls", "list", "rm", "remove", "delete", "destroy"], help="Sandbox action (default: ls)")
+    sp.add_argument("name", nargs="?", help="Sandbox alias (default: ai-sandbox)")
+    sp.add_argument("--driver", choices=["auto", "multipass", "docker"], default="auto", help="Sandbox backend (default: auto)")
+    sp.add_argument("--image", help="OS image (default: 24.04 for Multipass, ubuntu:24.04 for Docker)")
+    sp.add_argument("--cpus", type=int, default=2, help="vCPUs for Multipass VM (default: 2)")
+    sp.add_argument("--memory", default="2G", help="RAM for Multipass VM (default: 2G)")
+    sp.add_argument("--disk", default="10G", help="Disk size for Multipass VM (default: 10G)")
+    sp.add_argument("--port", type=int, help="Local SSH port for Docker sandbox (auto-picked if omitted)")
+    sp.add_argument("--workspace", default="/workspace", help="Default workspace directory inside sandbox (default: /workspace)")
+    sp.add_argument("--mount", help="Optional local folder to mount into the sandbox workspace")
+    sp.add_argument("--tag", default="ai", help="Tag to assign to sandbox (default: ai)")
+    sp.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    # agent (1-command agent client onboarding, VM prep, skill, prompt, audit, status)
+    sp = sub.add_parser("agent", help="Connect AI agents to VMs (prep, setup, status, handoff prompt, skill, audit)")
     sp.add_argument(
         "agent_action",
         nargs="?",
         default="status",
-        choices=["setup", "connect", "install", "status", "prompt", "skill", "audit", "uninstall", "mcp"],
-        help="Action: setup/connect, status, prompt, skill, audit, uninstall, mcp",
+        choices=["prep", "prepare", "ready", "setup", "connect", "install", "status", "prompt", "skill", "audit", "uninstall", "mcp"],
+        help="Action: prep/ready, setup/connect, status, prompt, skill, audit, uninstall, mcp",
     )
     sp.add_argument(
         "client",
         nargs="?",
-        help="Client for setup/uninstall (auto|claude-code|claude-desktop|cursor|windsurf|vscode|codex|gemini|antigravity|all|print), host for prompt, or install|print for skill",
+        help="Host for prep/prompt, client for setup/uninstall (auto|claude-code|claude-desktop|cursor|windsurf|vscode|codex|gemini|antigravity|all|print), or install|print for skill",
     )
-    sp.add_argument("--hosts", help="Restrict MCP server to matching hosts/tags/sources (e.g. source:vmware,@lab)")
+    sp.add_argument("--hosts", help="Restrict MCP server to matching hosts/tags/sources (e.g. @ai, source:vmware)")
     sp.add_argument("--readonly", action="store_true", help="Configure MCP server in read-only mode")
     sp.add_argument("--name", default="vmssh", help="MCP server entry name in client configs (default: vmssh)")
     sp.add_argument("--defaults", action="store_true", help="Also install fast SSH multiplexing defaults during setup")
+    sp.add_argument("--workspace", help="Default remote workspace directory to create & save (for `agent prep`)")
+    sp.add_argument("--snapshot", default="vmssh-ai-baseline", help="VMware baseline snapshot name (for `agent prep`)")
+    sp.add_argument("--no-snapshot", action="store_true", help="Skip creating a VMware checkpoint during `agent prep`")
+    sp.add_argument("--tag", default="ai", help="Tag to assign during `agent prep` (default: ai)")
+    sp.add_argument("--install-tools", action="store_true", help="Install git/curl/jq/tmux/ripgrep/python3 on Linux during `agent prep`")
     sp.add_argument("--no-skill", action="store_true", help="Skip installing the portable Agent Skill during setup")
     sp.add_argument("--remove-skill", action="store_true", help="Also remove the installed Agent Skill during uninstall")
     sp.add_argument("--skill-dir", help="Custom skills directory (default: ~/.agents/skills)")
@@ -9551,6 +10450,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return cmd_edit(args, cfg)
         if sub == "bg":
             return cmd_bg(args, cfg)
+        if sub == "wait":
+            return cmd_wait(args, cfg)
+        if sub == "sync-dir":
+            return cmd_sync_dir(args, cfg)
+        if sub in ("sandbox", "sb"):
+            return cmd_sandbox(args, cfg)
         if sub == "mcp":
             return cmd_mcp(args, cfg)
         if sub == "agent":

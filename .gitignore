@@ -3,3 +3,7 @@ __pycache__/
 .DS_Store
 Thumbs.db
 *.tmp
+build/
+dist/
+*.egg-info/
+*.tgz

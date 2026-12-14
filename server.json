@@ -1,0 +1,40 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.ShamWuo/vmssh",
+  "description": "Zero-dependency MCP server and CLI for AI VM setup, isolated Linux sandboxes, and safe non-interactive work inside local or remote VMs (VMware, Multipass, Docker, VirtualBox, UTM, Tailscale, SSH).",
+  "repository": {
+    "url": "https://github.com/ShamWuo/vmssh",
+    "source": "github"
+  },
+  "version": "2.2.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "vmssh",
+      "version": "2.2.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    },
+    {
+      "registryType": "pypi",
+      "identifier": "vmssh",
+      "version": "2.2.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ]
+    }
+  ]
+}

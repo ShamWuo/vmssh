@@ -21,6 +21,12 @@ Fixes real-world SSH headaches across macOS, Linux, and Windows:
       and auto-reconnecting sessions.
   - Multi-host fleet ops (`vmssh exec`, `vmssh push`, `vmssh pull`) across
       individual hosts, `@tag` groups, or `all`.
+  - AI Agent integration (`vmssh mcp`, `vmssh agent setup|status|prompt|skill|audit`,
+      `vmssh inspect`, `vmssh read`, `vmssh write`, `vmssh edit`, `vmssh bg`):
+      built-in zero-dependency MCP server (JSON-RPC 2.0 over stdio), 1-command
+      client setup for Claude Code/Desktop, Cursor, Windsurf, VS Code, Codex,
+      Gemini CLI, and Antigravity, host allowlist scoping, read-only mode,
+      audit logging, and safe non-interactive VM file/command/job primitives.
   - Optional local VM & container auto-discovery (`vmssh sync`, `vmssh discover`):
       VMware Fusion/Workstation/Player (3-tier vmrun/DHCP/ARP + power/bootstrap),
       Docker, VirtualBox, Multipass, UTM, and Tailscale.
@@ -33,8 +39,11 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import contextlib
+import difflib
 import getpass
 import glob as glob_mod
+import io
 import json
 import os
 import platform
@@ -48,11 +57,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 IS_WINDOWS = platform.system() == "Windows"
 IS_MACOS = platform.system() == "Darwin"
@@ -206,6 +216,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "vms": {},
     "hosts": {},
     "host_tags": {},
+    "agent": {},
 }
 
 
@@ -217,7 +228,7 @@ def load_config() -> Dict[str, Any]:
             loaded = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 for k, v in loaded.items():
-                    if k in ("vms", "hosts", "host_tags") and isinstance(v, dict):
+                    if k in ("vms", "hosts", "host_tags", "agent") and isinstance(v, dict):
                         cfg[k] = v
                     else:
                         cfg[k] = v
@@ -1104,7 +1115,7 @@ _VMX_SKIP_DIRS = {
 
 
 def discover_inventory_vmx(cfg: Dict[str, Any], extra_dirs: Optional[Sequence[Path]] = None) -> List[Path]:
-    """Find registered / known .vmx paths (including stopped VMs & CyberPatriot folders)."""
+    """Find registered / known .vmx paths (including stopped VMs)."""
     found: List[Path] = []
     seen: Set[str] = set()
 
@@ -1166,16 +1177,12 @@ def discover_inventory_vmx(cfg: Dict[str, Any], extra_dirs: Optional[Sequence[Pa
             h / "Virtual Machines",
             h / "Desktop",
             h / "Downloads",
-            h / "CyberPatriot",
         ])
     elif IS_WINDOWS:
         search_dirs.extend([
             h / "Documents" / "Virtual Machines",
             h / "Desktop",
             h / "Downloads",
-            h / "CyberPatriot",
-            h / "Documents" / "CyberPatriot",
-            Path(r"C:\CyberPatriot"),
             Path(r"C:\VMs"),
         ])
     else:
@@ -1183,7 +1190,6 @@ def discover_inventory_vmx(cfg: Dict[str, Any], extra_dirs: Optional[Sequence[Pa
             h / "vmware",
             h / "Desktop",
             h / "Downloads",
-            h / "CyberPatriot",
         ])
 
     visited_dirs: Set[str] = set()
@@ -1194,7 +1200,7 @@ def discover_inventory_vmx(cfg: Dict[str, Any], extra_dirs: Optional[Sequence[Pa
         if norm_sdir in visited_dirs:
             continue
         visited_dirs.add(norm_sdir)
-        # Deeper walk in dedicated VM/CyberPatriot dirs, shallower in Desktop/Downloads
+        # Deeper walk in dedicated VM dirs, shallower in Desktop/Downloads
         max_depth = 3 if sdir.name.lower() in ("desktop", "downloads") else 4
         try:
             for root, dirs, files in os.walk(sdir):
@@ -1682,31 +1688,199 @@ def discover_utm_hosts(cfg: Dict[str, Any]) -> List[HostEntry]:
     return hosts
 
 
-def discover_tailscale_hosts(cfg: Dict[str, Any]) -> List[HostEntry]:
-    """Discover online Tailscale tailnet peers via `tailscale status --json`."""
-    ts = shutil.which("tailscale") or (
-        "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
-        if IS_MACOS and Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale").is_file()
-        else None
-    )
-    if not ts:
-        return []
+def find_tailscale_bin() -> Optional[str]:
+    """Locate the Tailscale CLI binary across macOS, Linux, and Windows.
+
+    Handles common install pitfalls:
+      - macOS GUI app (/Applications/Tailscale.app/Contents/MacOS/Tailscale) not on PATH
+      - macOS dual-install conflict (Tailscale.app vs Homebrew CLI formula)
+      - Windows fresh winget/MSI install not yet reflected in current terminal PATH
+      - VMSSH_TAILSCALE_BIN environment override
+    """
+    override = os.environ.get("VMSSH_TAILSCALE_BIN")
+    if override:
+        p = Path(override).expanduser()
+        if p.is_file():
+            return str(p)
+        resolved = shutil.which(override)
+        if resolved:
+            return resolved
+
+    candidates: List[str] = []
+    which_ts = shutil.which("tailscale") or (shutil.which("tailscale.exe") if IS_WINDOWS else None)
+
+    if IS_MACOS:
+        app_cli = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+        if Path(app_cli).is_file():
+            candidates.append(app_cli)
+        if which_ts and which_ts not in candidates:
+            candidates.append(which_ts)
+        for p_str in ("/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"):
+            if Path(p_str).is_file() and p_str not in candidates:
+                candidates.append(p_str)
+        # If both Tailscale.app and Homebrew CLI exist, prefer whichever daemon is actually responding
+        if len(candidates) > 1:
+            for cand in candidates:
+                try:
+                    r = subprocess.run(
+                        [cand, "status", "--json"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=2.0,
+                    )
+                    if r.stdout.strip().startswith("{"):
+                        return cand
+                except Exception:
+                    continue
+        return candidates[0] if candidates else None
+
+    if IS_WINDOWS:
+        if which_ts:
+            candidates.append(which_ts)
+        for env_key, default_dir in (
+            ("ProgramFiles", r"C:\Program Files"),
+            ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+            ("LOCALAPPDATA", ""),
+        ):
+            base = os.environ.get(env_key) or default_dir
+            if base:
+                p = Path(base) / "Tailscale" / "tailscale.exe"
+                if p.is_file() and str(p) not in candidates:
+                    candidates.append(str(p))
+        return candidates[0] if candidates else None
+
+    # Linux / BSD
+    if which_ts:
+        return which_ts
+    for p_str in ("/usr/bin/tailscale", "/usr/local/bin/tailscale", "/sbin/tailscale"):
+        if Path(p_str).is_file():
+            return p_str
+    return None
+
+
+def detect_tailscale_conflicts() -> List[str]:
+    """Detect known Tailscale installation conflicts (e.g. macOS GUI app + Homebrew formula)."""
+    warnings: List[str] = []
+    if IS_MACOS:
+        app_cli = Path("/Applications/Tailscale.app/Contents/MacOS/Tailscale")
+        if app_cli.is_file():
+            for brew_bin in (Path("/opt/homebrew/bin/tailscale"), Path("/usr/local/bin/tailscale")):
+                if brew_bin.is_file():
+                    try:
+                        resolved = brew_bin.resolve()
+                    except OSError:
+                        resolved = brew_bin
+                    if "Tailscale.app" not in str(resolved):
+                        warnings.append(
+                            f"Both Tailscale.app and Homebrew CLI ({brew_bin}) are installed, which can cause "
+                            f"daemon socket conflicts. Recommended fix: `brew uninstall tailscale` (keep Tailscale.app)."
+                        )
+                        break
+    return warnings
+
+
+def get_tailscale_status(ts_bin: str, timeout: float = 4.0) -> Dict[str, Any]:
+    """Query `tailscale status --json` and normalize daemon/auth/IP state.
+
+    Note: Tailscale CLI exits non-zero when Stopped or NeedsLogin while still
+    printing valid JSON to stdout — always parse stdout JSON before treating the
+    daemon as unreachable.
+    """
+    info: Dict[str, Any] = {
+        "ok": False,
+        "daemon_up": False,
+        "state": "DaemonDown",
+        "ipv4": "",
+        "ipv6": "",
+        "dns_name": "",
+        "hostname": "",
+        "tailnet": "",
+        "auth_url": "",
+        "online_peers": 0,
+        "total_peers": 0,
+        "error": "",
+        "raw": {},
+    }
     try:
         res = subprocess.run(
-            [ts, "status", "--json"],
+            [ts_bin, "status", "--json"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=3.0,
+            timeout=timeout,
         )
-    except Exception:
+    except FileNotFoundError:
+        info["error"] = f"Tailscale binary not found: {ts_bin}"
+        return info
+    except subprocess.TimeoutExpired:
+        info["error"] = "Timed out querying tailscaled"
+        return info
+    except Exception as exc:
+        info["error"] = str(exc)
+        return info
+
+    raw_out = (res.stdout or "").strip()
+    raw_err = (res.stderr or "").strip()
+    data: Optional[Dict[str, Any]] = None
+    if raw_out.startswith("{"):
+        try:
+            parsed = json.loads(raw_out)
+            if isinstance(parsed, dict):
+                data = parsed
+        except json.JSONDecodeError:
+            data = None
+
+    if data is None:
+        info["error"] = raw_err or raw_out or f"tailscale status exited with code {res.returncode}"
+        return info
+
+    state = str(data.get("BackendState") or "Unknown")
+    self_node = data.get("Self") or {}
+    ips = self_node.get("TailscaleIPs") or []
+    ipv4 = next((str(ip) for ip in ips if "." in str(ip)), "")
+    ipv6 = next((str(ip) for ip in ips if ":" in str(ip)), "")
+    dns_name = str(self_node.get("DNSName") or "").rstrip(".")
+    hostname = str(self_node.get("HostName") or "")
+    tailnet = str((data.get("CurrentTailnet") or {}).get("Name") or "")
+    auth_url = str(data.get("AuthURL") or "")
+    peers = data.get("Peer") or {}
+    total_peers = len(peers) if isinstance(peers, dict) else 0
+    online_peers = (
+        sum(1 for p in peers.values() if isinstance(p, dict) and p.get("Online"))
+        if isinstance(peers, dict)
+        else 0
+    )
+
+    info.update(
+        {
+            "ok": True,
+            "daemon_up": True,
+            "state": state,
+            "ipv4": ipv4,
+            "ipv6": ipv6,
+            "dns_name": dns_name,
+            "hostname": hostname,
+            "tailnet": tailnet,
+            "auth_url": auth_url,
+            "online_peers": online_peers,
+            "total_peers": total_peers,
+            "error": raw_err if res.returncode != 0 and state != "Running" else "",
+            "raw": data,
+        }
+    )
+    return info
+
+
+def discover_tailscale_hosts(cfg: Dict[str, Any]) -> List[HostEntry]:
+    """Discover online Tailscale tailnet peers via `tailscale status --json`."""
+    ts = find_tailscale_bin()
+    if not ts:
         return []
-    if res.returncode != 0:
+    st = get_tailscale_status(ts, timeout=3.0)
+    if not st["ok"] or st["state"] != "Running":
         return []
-    try:
-        data = json.loads(res.stdout)
-    except json.JSONDecodeError:
-        return []
+    data = st["raw"]
 
     hosts: List[HostEntry] = []
     peers = data.get("Peer") or {}
@@ -1718,7 +1892,7 @@ def discover_tailscale_hosts(cfg: Dict[str, Any]) -> List[HostEntry]:
         if not short_name:
             continue
         ips = peer.get("TailscaleIPs") or []
-        ip = str(ips[0]) if ips else dns_name
+        ip = next((str(x) for x in ips if "." in str(x)), str(ips[0]) if ips else dns_name)
         os_name = str(peer.get("OS") or "")
         hosts.append(
             HostEntry(
@@ -4311,46 +4485,109 @@ def cmd_exec(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     command_parts = list(args.command)
     if command_parts and command_parts[0] == "--":
         command_parts = command_parts[1:]
-    if not command_parts:
-        log_fail("Provide a command to run, e.g.: vmssh exec @prod -- uname -a")
-        return 2
-    remote_cmd = " ".join(command_parts) if len(command_parts) > 1 else command_parts[0]
+
+    script_path = getattr(args, "script", None)
+    use_stdin = bool(getattr(args, "stdin", False))
+    stdin_data: Optional[str] = None
+
+    if script_path:
+        sp = Path(script_path).expanduser()
+        if not sp.is_file():
+            log_fail(f"Script file not found: {sp}")
+            return 2
+        remote_cmd = sp.read_text(encoding="utf-8")
+    else:
+        if not command_parts:
+            log_fail("Provide a command to run, e.g.: vmssh exec @prod -- uname -a")
+            return 2
+        remote_cmd = " ".join(command_parts) if len(command_parts) > 1 else command_parts[0]
+
+    if use_stdin:
+        stdin_data = sys.stdin.read()
+
+    env_map: Dict[str, str] = {}
+    for item in (getattr(args, "env", None) or []):
+        if "=" not in item:
+            log_fail(f"Invalid --env entry '{item}' (expected KEY=VALUE).")
+            return 2
+        k, v = item.split("=", 1)
+        k = k.strip()
+        if not k:
+            log_fail(f"Invalid --env key in '{item}'.")
+            return 2
+        env_map[k] = v
+
+    json_out = bool(getattr(args, "json", False))
+    raw_out = bool(getattr(args, "raw", False))
+    cwd = getattr(args, "cwd", None)
+    shell = getattr(args, "shell", "auto") or "auto"
+    max_output = getattr(args, "max_output", 0) or 0
 
     hosts = discover_all_hosts(cfg, include_stopped=False, probe_ssh=False, source_filter=getattr(args, "source", None))
     targets = resolve_target_hosts(hosts, args.target, cfg=cfg)
     if not targets:
-        log_fail(f"No reachable hosts matched '{args.target}'.")
+        if json_out:
+            print(json.dumps({"ok": False, "error": f"No reachable hosts matched '{args.target}'.", "results": []}, indent=2))
+        else:
+            log_fail(f"No reachable hosts matched '{args.target}'.")
         return 1
 
-    def _run_one(h: HostEntry) -> Tuple[HostEntry, int, str, str]:
-        if not h.hostname:
-            return h, 1, "", "No IP/hostname resolved"
-        cmd = _build_ssh_cmd_for_host(
+    def _run_one(h: HostEntry) -> Dict[str, Any]:
+        return agent_exec_on_host(
             h,
             cfg,
+            remote_cmd,
+            cwd=cwd,
+            env=env_map or None,
+            stdin_data=stdin_data,
+            timeout=args.timeout,
+            max_output_bytes=max_output,
+            shell=shell,
             user_override=args.user,
-            extra_opts=["-o", "BatchMode=yes", "-o", "ConnectTimeout=5"],
+            non_interactive=bool(json_out or raw_out or cwd or env_map or script_path),
         )
-        cmd.append(remote_cmd)
-        try:
-            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=args.timeout)
-            return h, res.returncode, res.stdout, res.stderr
-        except subprocess.TimeoutExpired:
-            return h, 124, "", f"Timed out after {args.timeout}s"
-        except Exception as exc:
-            return h, 1, "", str(exc)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(targets))) as pool:
         results = list(pool.map(_run_one, targets))
 
+    if json_out:
+        if len(results) == 1:
+            print(json.dumps(results[0], indent=2))
+        else:
+            print(json.dumps({
+                "ok": all(r["ok"] for r in results),
+                "results": results,
+            }, indent=2))
+        if len(results) == 1:
+            return int(results[0]["exit_code"]) if results[0]["exit_code"] != 0 else 0
+        return 0 if all(r["ok"] for r in results) else 1
+
+    if raw_out:
+        failures = 0
+        for r in results:
+            if r["stdout"]:
+                sys.stdout.write(r["stdout"])
+                if not r["stdout"].endswith("\n"):
+                    sys.stdout.write("\n")
+            if r["stderr"]:
+                sys.stderr.write(r["stderr"])
+                if not r["stderr"].endswith("\n"):
+                    sys.stderr.write("\n")
+            if r["exit_code"] != 0:
+                failures += 1
+        if len(results) == 1:
+            return int(results[0]["exit_code"])
+        return 1 if failures else 0
+
     failures = 0
-    for h, rc, out, err in results:
+    for r in results:
+        rc = int(r["exit_code"])
         badge = c_green("OK") if rc == 0 else c_red(f"EXIT {rc}")
-        print(f"\n{c_bold('=== ' + h.alias)} ({h.hostname}) [{badge}{c_bold('] ===')}")
-        if out:
-            print(out.rstrip("\n"))
-        if err:
-            print(c_red(err.rstrip("\n")), file=sys.stderr)
+        print(f"\n{c_bold('=== ' + r['host'])} ({r['hostname'] or '-'}) [{badge}{c_bold('] ===')}")
+        if r["stdout"]:
+            print(r["stdout"].rstrip("\n"))
+        if r["stderr"]:
+            print(c_red(r["stderr"].rstrip("\n")), file=sys.stderr)
         if rc != 0:
             failures += 1
 
@@ -4663,9 +4900,14 @@ def cmd_doctor(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         avail_providers.append("multipass")
     if IS_MACOS and (shutil.which("utmctl") or Path("/Applications/UTM.app/Contents/MacOS/utmctl").is_file()):
         avail_providers.append("utm")
-    if shutil.which("tailscale"):
-        avail_providers.append("tailscale")
+    ts_bin = find_tailscale_bin()
+    if ts_bin:
+        ts_st = get_tailscale_status(ts_bin, timeout=2.0)
+        ts_label = f"tailscale ({ts_st['state']})" if ts_st["daemon_up"] else "tailscale (daemon stopped)"
+        avail_providers.append(ts_label)
     log_info(f"Discovery providers detected: {', '.join(avail_providers) if avail_providers else 'none (using ~/.ssh/config & managed hosts)'}")
+    for ts_warn in detect_tailscale_conflicts():
+        log_warn(ts_warn)
 
     if vmrun:
         dhcp = read_vmware_dhcp_leases()
@@ -5064,428 +5306,3768 @@ def cmd_path(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     return 0
 
 
-def _open_ssh_session(host: HostEntry, cfg: Dict[str, Any]) -> int:
-    cmd = _build_ssh_cmd_for_host(host, cfg, user_override=host.user or None)
-    # Prevent indefinite hang when a VM IP is unreachable or behind another machine's NAT
-    if not any("ConnectTimeout=" in tok for tok in cmd):
-        cmd[1:1] = ["-o", "ConnectTimeout=8"]
-    log_info(f"Connecting to {c_bold(host.alias)} ({host.user + '@' if host.user else ''}{host.hostname}:{host.port}) ...")
-    rc = subprocess.call(cmd)
-    if rc == 255:
-        log_warn(f"SSH connection failed (exit 255). Diagnose & auto-fix with: vmssh fix {host.alias}")
-    return rc
+# ---------------------------------------------------------------------------
+# Tailscale Guided Install, Daemon Recovery & Login (`vmssh tailscale`)
+# ---------------------------------------------------------------------------
 
 
-def _build_windows_nat_relay_ps(vm_ip: str, listen_port: int = 2222) -> str:
+def build_tailscale_linux_snippet(
+    authkey: str = "",
+    hostname: str = "",
+    enable_ssh: bool = False,
+    qr: bool = False,
+    standalone: bool = True,
+) -> str:
+    """Build a hardened Bash snippet to install Tailscale, start tailscaled, and login cleanly."""
+    lines: List[str] = []
+    if standalone:
+        lines.extend(
+            [
+                "set -e",
+                "CONN_USER=\"$(whoami)\"",
+                "run_root() {",
+                "  if [ \"$(id -u)\" -eq 0 ]; then \"$@\";",
+                "  elif command -v sudo >/dev/null 2>&1; then sudo \"$@\";",
+                "  else echo 'Need root or sudo to install/start Tailscale.' >&2; return 1; fi",
+                "}",
+            ]
+        )
+
+    lines.extend(
+        [
+            "if ! command -v tailscale >/dev/null 2>&1; then",
+            "  if command -v curl >/dev/null 2>&1; then",
+            "    curl -fsSL https://tailscale.com/install.sh | sh",
+            "  elif command -v wget >/dev/null 2>&1; then",
+            "    wget -qO- https://tailscale.com/install.sh | sh",
+            "  else",
+            "    echo 'Error: install curl or wget first (e.g. sudo apt-get install -y curl).' >&2; exit 1",
+            "  fi",
+            "fi",
+            "if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then",
+            "  run_root systemctl enable --now tailscaled >/dev/null 2>&1 || true",
+            "elif command -v service >/dev/null 2>&1; then",
+            "  run_root service tailscaled start >/dev/null 2>&1 || true",
+            "fi",
+            "for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do",
+            "  tailscale status --json 2>/dev/null | grep -q '\"BackendState\"' && break",
+            "  sleep 1",
+            "done",
+        ]
+    )
+
+    up_flags: List[str] = []
+    if authkey:
+        up_flags.append(f"--authkey={shlex.quote(authkey)}")
+    if hostname:
+        up_flags.append(f"--hostname={shlex.quote(hostname)}")
+    if enable_ssh:
+        up_flags.append("--ssh")
+    if qr:
+        up_flags.append("--qr")
+    extra = (" " + " ".join(up_flags)) if up_flags else ""
+
+    lines.extend(
+        [
+            "OP_FLAG=\"\"",
+            "[ \"$(id -u)\" -ne 0 ] && [ -n \"$CONN_USER\" ] && OP_FLAG=\"--operator=$CONN_USER\"",
+            f"if ! run_root tailscale up $OP_FLAG{extra}; then",
+            f"  run_root tailscale up --reset $OP_FLAG{extra}",
+            "fi",
+            "TS_IP=\"$(tailscale ip -4 2>/dev/null | head -n1)\"",
+            "[ -n \"$TS_IP\" ] && echo \"VMSSH_TAILSCALE_CONNECT: $CONN_USER@$TS_IP\" || true",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _ps_quote(val: str) -> str:
+    return "'" + val.replace("'", "''") + "'"
+
+
+def build_tailscale_windows_snippet(
+    authkey: str = "",
+    hostname: str = "",
+    qr: bool = False,
+) -> str:
+    """Build a hardened PowerShell snippet to install Tailscale, start its service, and login cleanly."""
+    up_args = ["'up'"]
+    if authkey:
+        up_args.append(_ps_quote(f"--authkey={authkey}"))
+    if hostname:
+        up_args.append(_ps_quote(f"--hostname={hostname}"))
+    if qr:
+        up_args.append("'--qr'")
+    args_expr = ", ".join(up_args)
+
     return (
-        f"netsh interface portproxy delete v4tov4 listenport={listen_port} listenaddress=0.0.0.0 2>$null; "
-        f"netsh interface portproxy add v4tov4 listenport={listen_port} listenaddress=0.0.0.0 connectport=22 connectaddress={vm_ip}; "
-        f"New-NetFirewallRule -DisplayName 'vmssh-relay-{listen_port}' -Direction Inbound -Protocol TCP -LocalPort {listen_port} -Action Allow -ErrorAction SilentlyContinue | Out-Null; "
-        f"$ips = Get-NetIPAddress -AddressFamily IPv4 | Where-Object {{ $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' -and $_.InterfaceAlias -notlike '*VMware*' -and $_.InterfaceAlias -notlike '*vEthernet*' -and $_.InterfaceAlias -notlike '*VPN*' -and $_.InterfaceAlias -notlike '*Tailscale*' }}; "
-        f"$lan = ($ips | Where-Object {{ $_.IPAddress -like '192.168.*' }} | Select-Object -First 1 -ExpandProperty IPAddress); "
-        f"if (-not $lan) {{ $lan = ($ips | Select-Object -First 1 -ExpandProperty IPAddress) }}; "
-        f"Write-Output \"VMSSH_RELAY: $lan:{listen_port}\""
+        "function Find-TailscaleExe {\n"
+        "  $cmd = Get-Command tailscale -ErrorAction SilentlyContinue\n"
+        "  if ($cmd) { return $cmd.Source }\n"
+        "  foreach ($p in @(\"$env:ProgramFiles\\Tailscale\\tailscale.exe\", \"${env:ProgramFiles(x86)}\\Tailscale\\tailscale.exe\")) {\n"
+        "    if ($p -and (Test-Path -LiteralPath $p)) { return $p }\n"
+        "  }\n"
+        "  return $null\n"
+        "}\n"
+        "$tsExe = Find-TailscaleExe\n"
+        "if (-not $tsExe) {\n"
+        "  if (Get-Command winget -ErrorAction SilentlyContinue) {\n"
+        "    winget install --id Tailscale.Tailscale -e --accept-source-agreements --accept-package-agreements | Out-Null\n"
+        "  } elseif (Get-Command choco -ErrorAction SilentlyContinue) {\n"
+        "    choco install tailscale -y | Out-Null\n"
+        "  } else {\n"
+        "    Write-Error 'Install Tailscale from https://tailscale.com/download/windows first.'; exit 1\n"
+        "  }\n"
+        "  $tsExe = Find-TailscaleExe\n"
+        "}\n"
+        "if (-not $tsExe) { Write-Error 'Tailscale executable not found after install.'; exit 1 }\n"
+        "try { Start-Service -Name Tailscale -ErrorAction SilentlyContinue } catch {}\n"
+        "$ipn = Join-Path (Split-Path -Parent $tsExe) 'tailscale-ipn.exe'\n"
+        "if (Test-Path -LiteralPath $ipn) { try { Start-Process -FilePath $ipn -ErrorAction SilentlyContinue } catch {} }\n"
+        "for ($i = 0; $i -lt 20; $i++) {\n"
+        "  $st = (& $tsExe status --json 2>$null | Out-String)\n"
+        "  if ($st -match 'BackendState') { break }\n"
+        "  Start-Sleep -Seconds 1\n"
+        "}\n"
+        f"$upArgs = @({args_expr})\n"
+        "& $tsExe @upArgs\n"
+        "if ($LASTEXITCODE -ne 0) {\n"
+        "  $resetArgs = @('up', '--reset') + $upArgs[1..($upArgs.Length - 1)]\n"
+        "  & $tsExe @resetArgs\n"
+        "}\n"
+        "$tsIp = (& $tsExe ip -4 2>$null | Select-Object -First 1)\n"
+        "if ($tsIp) { Write-Output \"VMSSH_TAILSCALE_CONNECT: $env:USERNAME@$tsIp\" }\n"
     )
 
 
-def _print_windows_nat_relay(vm_ip: str, listen_port: int = 2222) -> str:
-    cmd = _build_windows_nat_relay_ps(vm_ip, listen_port=listen_port)
-    copied = copy_to_clipboard(cmd)
-    log_warn(f"Cannot reach {vm_ip}:22 directly — it's likely a private VMware NAT IP on another PC.")
-    log_info("Run this 1-line command in Admin PowerShell on the Windows PC running VMware (no Bridged mode needed!):")
-    print()
-    print(cmd)
-    print()
-    if copied:
-        log_info("Copied to your clipboard! It forwards port 2222 -> the VM and prints `VMSSH_RELAY: <windows-ip>:2222`.")
+def build_tailscale_oneliner(
+    is_windows: bool,
+    authkey: str = "",
+    hostname: str = "",
+    enable_ssh: bool = False,
+    qr: bool = False,
+) -> str:
+    """Generate a single-line copy-paste command to install and log into Tailscale on a guest VM."""
+    if is_windows:
+        ps = build_tailscale_windows_snippet(authkey=authkey, hostname=hostname, qr=qr)
+        encoded = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
+        return f"powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}"
+    script = build_tailscale_linux_snippet(
+        authkey=authkey,
+        hostname=hostname,
+        enable_ssh=enable_ssh,
+        qr=qr,
+        standalone=True,
+    )
+    encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
+    return f"echo '{encoded}' | base64 -d | bash"
+
+
+def ensure_tailscale_daemon(ts_bin: str, wait_secs: float = 20.0) -> Dict[str, Any]:
+    """Ensure the local Tailscale daemon/service is running and responding to `status --json`."""
+    st = get_tailscale_status(ts_bin)
+    if st["daemon_up"] and st["state"] not in ("Starting", "NoState"):
+        return st
+
+    if not st["daemon_up"]:
+        log_info("Tailscale daemon is not running yet — starting it...")
+        if IS_MACOS:
+            if Path("/Applications/Tailscale.app").exists() or "Tailscale.app" in ts_bin:
+                subprocess.run(["open", "-a", "Tailscale"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                log_info("Launched Tailscale.app (if macOS asks to approve the Network Extension, click Allow).")
+            elif shutil.which("brew"):
+                cmd = ["brew", "services", "start", "tailscale"]
+                if os.geteuid() != 0 and shutil.which("sudo"):
+                    cmd = ["sudo"] + cmd
+                subprocess.run(cmd)
+        elif IS_LINUX:
+            prefix = ["sudo"] if (os.geteuid() != 0 and shutil.which("sudo")) else []
+            if Path("/run/systemd/system").is_dir() and shutil.which("systemctl"):
+                subprocess.run(prefix + ["systemctl", "enable", "--now", "tailscaled"])
+            elif shutil.which("service"):
+                subprocess.run(prefix + ["service", "tailscaled", "start"])
+            else:
+                log_warn(
+                    "No systemd/init service manager detected (e.g. container or WSL without systemd). "
+                    "Start the daemon manually in another terminal: `sudo tailscaled --tun=userspace-networking`"
+                )
+        elif IS_WINDOWS:
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", "Start-Service -Name Tailscale -ErrorAction SilentlyContinue"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            ipn = Path(ts_bin).parent / "tailscale-ipn.exe"
+            if ipn.is_file():
+                try:
+                    subprocess.Popen([str(ipn)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except Exception:
+                    pass
+
+    deadline = time.time() + max(1.0, wait_secs)
+    while time.time() < deadline:
+        st = get_tailscale_status(ts_bin, timeout=3.0)
+        if st["daemon_up"] and st["state"] not in ("Starting", "NoState"):
+            return st
+        time.sleep(1.0)
+    return get_tailscale_status(ts_bin, timeout=3.0)
+
+
+def install_tailscale() -> Optional[str]:
+    """Install Tailscale using the safest official method for the current OS."""
+    existing = find_tailscale_bin()
+    if existing:
+        return existing
+
+    if IS_MACOS:
+        if shutil.which("brew"):
+            log_info("Installing Tailscale via Homebrew (`brew install --cask tailscale`)...")
+            res = subprocess.run(["brew", "install", "--cask", "tailscale"])
+            if res.returncode != 0:
+                log_fail("Homebrew cask install failed. You can also install Tailscale from https://tailscale.com/download/mac")
+                return None
+        else:
+            log_fail("Homebrew is not installed, so Tailscale cannot be auto-installed from the terminal on macOS.")
+            log_info("Install Tailscale from the Mac App Store or https://tailscale.com/download/mac, then re-run `vmssh tailscale`.")
+            return None
+    elif IS_LINUX:
+        if shutil.which("curl"):
+            log_info("Installing Tailscale via official install script (`curl -fsSL https://tailscale.com/install.sh | sh`)...")
+            res = subprocess.run(["sh", "-c", "curl -fsSL https://tailscale.com/install.sh | sh"])
+        elif shutil.which("wget"):
+            log_info("Installing Tailscale via official install script (`wget -qO- https://tailscale.com/install.sh | sh`)...")
+            res = subprocess.run(["sh", "-c", "wget -qO- https://tailscale.com/install.sh | sh"])
+        else:
+            log_fail("Neither `curl` nor `wget` is installed. Install one first (e.g. `sudo apt-get install -y curl`) and re-run `vmssh tailscale`.")
+            return None
+        if res.returncode != 0:
+            log_fail("Tailscale install script failed. See output above.")
+            return None
+    elif IS_WINDOWS:
+        if shutil.which("winget"):
+            log_info("Installing Tailscale via winget (`Tailscale.Tailscale`)...")
+            res = subprocess.run(
+                [
+                    "winget", "install", "--id", "Tailscale.Tailscale", "-e",
+                    "--accept-source-agreements", "--accept-package-agreements",
+                ]
+            )
+            if res.returncode != 0:
+                log_fail("winget install failed. Download Tailscale directly from https://tailscale.com/download/windows")
+                return None
+        elif shutil.which("choco"):
+            log_info("Installing Tailscale via Chocolatey (`choco install tailscale -y`)...")
+            res = subprocess.run(["choco", "install", "tailscale", "-y"])
+            if res.returncode != 0:
+                log_fail("Chocolatey install failed. Download Tailscale from https://tailscale.com/download/windows")
+                return None
+        else:
+            log_fail("Neither `winget` nor `choco` was found.")
+            log_info("Download and run the official installer from https://tailscale.com/download/windows, then re-run `vmssh tailscale`.")
+            return None
+    else:
+        log_fail(f"Unsupported OS for automatic Tailscale install: {platform.system()}")
+        return None
+
+    return find_tailscale_bin()
+
+
+def build_tailscale_up_cmd(
+    ts_bin: str,
+    *,
+    use_sudo: bool = False,
+    authkey: str = "",
+    hostname: str = "",
+    enable_ssh: bool = False,
+    qr: bool = False,
+    reauth: bool = False,
+    reset: bool = False,
+    operator_user: str = "",
+) -> List[str]:
+    """Construct a safe `tailscale up` command list."""
+    cmd: List[str] = []
+    if use_sudo and not IS_WINDOWS:
+        cmd.append("sudo")
+    cmd.extend([ts_bin, "up"])
+    if authkey:
+        cmd.append(f"--authkey={authkey}")
+    if hostname:
+        cmd.append(f"--hostname={hostname}")
+    if enable_ssh and not IS_WINDOWS:
+        cmd.append("--ssh")
+    if qr:
+        cmd.append("--qr")
+    if reauth:
+        cmd.append("--force-reauth")
+    if reset:
+        cmd.append("--reset")
+    if operator_user and IS_LINUX and use_sudo:
+        cmd.append(f"--operator={operator_user}")
     return cmd
 
 
-def _save_and_connect_cpat_target(
-    raw_conn: str,
-    key_path: Path,
-    cfg: Dict[str, Any],
-    default_alias: str = "cpat1",
-    no_connect: bool = False,
-    relay_port: int = 2222,
-) -> int:
-    user, host_ip, port = parse_target_spec(raw_conn)
-    port = port or 22
-    if not host_ip:
-        log_fail("A valid IP or user@ip is required.")
-        return 1
-
-    # Fast 2-second reachability check before saving/connecting so SSH never hangs silently
-    ok, lat, _, _ = probe_ssh_endpoint(host_ip, port, timeout=2.0, grab_banner=False)
-    if not ok:
-        _print_windows_nat_relay(host_ip, listen_port=relay_port)
-        relayed = input(
-            f"Enter the printed `<windows-ip>:{relay_port}` (or press Enter to save `{raw_conn}` anyway): "
-        ).strip()
-        if relayed:
-            r_user, r_host, r_port = parse_target_spec(relayed)
-            if r_host:
-                host_ip = r_host
-                port = r_port or relay_port
-                if r_user:
-                    user = r_user
-                ok, lat, _, _ = probe_ssh_endpoint(host_ip, port, timeout=2.5, grab_banner=False)
-                if ok:
-                    log_ok(f"Reachable via relay: {host_ip}:{port} ({lat:.1f}ms)")
-                else:
-                    log_warn(f"Still could not reach {host_ip}:{port} — double-check Windows Firewall or IP.")
-
-    alias_name = input(f"Short alias to save as [{default_alias}]: ").strip() or default_alias
-    if alias_name in KNOWN_SUBCOMMANDS:
-        log_warn(f"'{alias_name}' is a vmssh subcommand — using '{default_alias}' instead so `vmssh {default_alias}` works.")
-        alias_name = default_alias
-
-    target_spec = f"{user + '@' if user else ''}{host_ip}" + (f":{port}" if port != 22 else "")
-    add_ns = argparse.Namespace(
-        alias=alias_name, target=target_spec, user=None, port=None,
-        identity_file=str(key_path), proxy_jump=None, tags="cyberpatriot",
-        identities_only=True, legacy=False,
+def _run_streaming_capture(cmd: List[str]) -> Tuple[int, str]:
+    """Run a command streaming combined stdout/stderr live while also capturing text for error recovery."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
     )
-    cmd_add(add_ns, cfg)
-    if no_connect:
-        return 0
-    return _open_ssh_session(
-        HostEntry(alias=alias_name, ip=host_ip, user=user or "", port=port, identity_file=str(key_path)),
-        cfg,
+    chunks: List[str] = []
+    assert proc.stdout is not None
+    try:
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            chunks.append(line)
+    finally:
+        proc.stdout.close()
+    rc = proc.wait()
+    return rc, "".join(chunks)
+
+
+def run_tailscale_login(
+    ts_bin: str,
+    *,
+    authkey: str = "",
+    hostname: str = "",
+    enable_ssh: bool = False,
+    qr: bool = False,
+    reauth: bool = False,
+    reset: bool = False,
+) -> Tuple[int, Dict[str, Any]]:
+    """Run `tailscale up` with automatic recovery for common Linux/macOS/Windows pitfalls."""
+    if enable_ssh and IS_WINDOWS:
+        log_warn("Tailscale SSH server (`--ssh`) is not supported on Windows; continuing without `--ssh`.")
+        enable_ssh = False
+
+    is_non_root_linux = IS_LINUX and hasattr(os, "geteuid") and os.geteuid() != 0
+    current_user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+    use_sudo = False
+
+    if is_non_root_linux and shutil.which("sudo"):
+        # Pre-authenticate sudo cleanly on the controlling TTY so streaming output is never garbled
+        use_sudo = True
+        log_info("Linux requires root privileges for `tailscale up` (will also grant `--operator` to your user).")
+        sudo_check = subprocess.run(["sudo", "-v"])
+        if sudo_check.returncode != 0:
+            log_warn("`sudo` authentication failed; attempting `tailscale up` without sudo...")
+            use_sudo = False
+
+    cmd = build_tailscale_up_cmd(
+        ts_bin,
+        use_sudo=use_sudo,
+        authkey=authkey,
+        hostname=hostname,
+        enable_ssh=enable_ssh,
+        qr=qr,
+        reauth=reauth,
+        reset=reset,
+        operator_user=current_user,
     )
+    log_info("Connecting & authenticating with Tailscale (open the login link below if prompted)...")
+    rc, out = _run_streaming_capture(cmd)
+    low = out.lower()
+
+    # Recovery 1: Non-default flags conflict -> retry cleanly with --reset
+    if rc != 0 and not reset and ("non-default flags" in low or "--reset" in low):
+        log_warn("Tailscale reported existing non-default flags — retrying automatically with `--reset`...")
+        cmd = build_tailscale_up_cmd(
+            ts_bin,
+            use_sudo=use_sudo,
+            authkey=authkey,
+            hostname=hostname,
+            enable_ssh=enable_ssh,
+            qr=qr,
+            reauth=reauth,
+            reset=True,
+            operator_user=current_user,
+        )
+        rc, out = _run_streaming_capture(cmd)
+        low = out.lower()
+
+    # Recovery 2: Linux access denied when sudo wasn't used -> retry with sudo + --operator
+    if rc != 0 and not use_sudo and not IS_WINDOWS and ("access denied" in low or "permission denied" in low) and shutil.which("sudo"):
+        log_warn("Tailscale returned Access Denied — retrying with `sudo`...")
+        subprocess.run(["sudo", "-v"])
+        cmd = build_tailscale_up_cmd(
+            ts_bin,
+            use_sudo=True,
+            authkey=authkey,
+            hostname=hostname,
+            enable_ssh=enable_ssh,
+            qr=qr,
+            reauth=reauth,
+            reset=reset,
+            operator_user=current_user,
+        )
+        rc, out = _run_streaming_capture(cmd)
+        low = out.lower()
+
+    # Recovery 3: Daemon went away right before `up` -> restart daemon and retry once
+    if rc != 0 and ("failed to connect to local tailscaled" in low or "tailscaled" in low and "not running" in low):
+        log_warn("Lost connection to local tailscaled — restarting daemon and retrying once...")
+        ensure_tailscale_daemon(ts_bin, wait_secs=15.0)
+        rc, out = _run_streaming_capture(cmd)
+
+    # Wait briefly for BackendState == Running and IPv4 assignment
+    st = get_tailscale_status(ts_bin, timeout=4.0)
+    if rc == 0:
+        deadline = time.time() + 10.0
+        while time.time() < deadline and (st["state"] != "Running" or not st["ipv4"]):
+            time.sleep(1.0)
+            st = get_tailscale_status(ts_bin, timeout=3.0)
+    return rc, st
 
 
-def _is_cyberpatriot_vm(vm: HostEntry) -> bool:
-    hay = f"{vm.alias} {vm.display_name} {vm.vmx_path}".lower()
-    return any(tok in hay for tok in ("cyberpatriot", "cpat", "cp1", "cp2", "cp_", "cp-", "round", "semifinal", "practice"))
+def _print_tailscale_summary(ts_bin: str, st: Dict[str, Any]) -> None:
+    """Pretty-print Tailscale status details."""
+    state = st["state"]
+    state_colored = c_green(state) if state == "Running" else (c_yellow(state) if st["daemon_up"] else c_red(state))
+    print(f"  Binary         : {ts_bin}")
+    print(f"  State          : {state_colored}")
+    if st["ipv4"]:
+        print(f"  Tailscale IPv4 : {c_bold(st['ipv4'])}")
+    if st["dns_name"]:
+        print(f"  MagicDNS       : {st['dns_name']}")
+    if st["tailnet"]:
+        print(f"  Tailnet        : {st['tailnet']}")
+    if st["daemon_up"]:
+        print(f"  Peers          : {st['online_peers']} online / {st['total_peers']} total")
+    if st["auth_url"]:
+        print(f"  Login URL      : {c_cyan(st['auth_url'])}")
+    if st["error"] and not st["daemon_up"]:
+        print(f"  Daemon error   : {st['error']}")
 
 
-def _print_cyberpatriot_oneliner(pubkey: str, is_windows: bool, with_tailscale: bool = False) -> str:
-    if with_tailscale:
-        if is_windows:
-            ps = build_windows_bootstrap_ps(pubkey) + (
-                "\nif (-not (Get-Command tailscale -ErrorAction SilentlyContinue)) {\n"
-                "    winget install --id Tailscale.Tailscale -e --accept-source-agreements --accept-package-agreements | Out-Null\n"
-                "}\n"
-                "& 'C:\\Program Files\\Tailscale\\tailscale.exe' up\n"
-                "$tsIp = (& 'C:\\Program Files\\Tailscale\\tailscale.exe' ip -4 2>$null | Select-Object -First 1)\n"
-                "if ($tsIp) { Write-Output \"VMSSH_TAILSCALE_CONNECT: $env:USERNAME@$tsIp\" }\n"
-            )
-            encoded = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
-            oneliner = f"powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {encoded}"
-        else:
-            script = build_linux_bootstrap_script(pubkey, sudo_pass=None) + (
-                "\nif ! command -v tailscale >/dev/null 2>&1; then\n"
-                "  curl -fsSL https://tailscale.com/install.sh | sh\n"
-                "fi\n"
-                "run_root tailscale up\n"
-                "TS_IP=\"$(tailscale ip -4 2>/dev/null | head -n1)\"\n"
-                "[ -n \"$TS_IP\" ] && echo \"VMSSH_TAILSCALE_CONNECT: $CONN_USER@$TS_IP\" || true\n"
-            )
-            encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
-            oneliner = f"echo '{encoded}' | base64 -d | bash"
-    else:
-        oneliner = build_oneliner(pubkey, is_windows=is_windows)
+def cmd_tailscale(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    """One-command bug-free Tailscale installer, daemon fixer, login helper, and peer sync."""
+    action = (getattr(args, "ts_action", None) or "setup").lower()
+    authkey = getattr(args, "authkey", None) or os.environ.get("TS_AUTHKEY", "")
+    hostname = getattr(args, "hostname", None) or ""
+    enable_ssh = bool(getattr(args, "ssh", False))
+    qr = bool(getattr(args, "qr", False))
+    reauth = bool(getattr(args, "reauth", False))
+    reset = bool(getattr(args, "reset", False))
+    no_sync = bool(getattr(args, "no_sync", False))
 
-    copied = copy_to_clipboard(oneliner)
-    os_label = "Windows (Run PowerShell as Administrator)" if is_windows else "Linux (Terminal / Bash)"
-    mode_label = "SSH + Tailscale" if with_tailscale else "SSH"
-    log_ok(f"CyberPatriot {mode_label} setup one-liner for {os_label}:")
-    print()
-    print(oneliner)
-    print()
-    if copied:
-        log_info("Copied to your clipboard! Paste it into the VM console and press Enter.")
-    else:
-        log_info("Copy and paste the command above into the VM console and press Enter.")
-    if with_tailscale:
-        log_info("It will install/start OpenSSH + Tailscale (follow the login link shown), install your key, and print `VMSSH_TAILSCALE_CONNECT: user@100.x.y.z`.")
-    else:
-        log_info("It will install/start OpenSSH Server, open port 22, install your key, and print `VMSSH_CONNECT: user@ip`.")
-    return oneliner
-
-
-def cmd_cyberpatriot(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
-    """Guided one-command workflow for VMware CyberPatriot VMs."""
-    key_path = ensure_ssh_key(Path(args.key or cfg.get("identity_file") or default_key_path()).expanduser())
-    ensure_ssh_config_include()
-    pubkey = Path(f"{key_path}.pub").read_text(encoding="utf-8").strip()
-
-    # Fast-path: print Windows VMware NAT relay command for a VM IP
-    if getattr(args, "relay", None):
-        _print_windows_nat_relay(args.relay.strip(), listen_port=getattr(args, "relay_port", 2222) or 2222)
-        return 0
-
-    # Fast-path: standalone guest one-liner (SSH only, or SSH + Tailscale for NAT/remote networks)
-    if args.oneliner or getattr(args, "tailscale", False):
-        if args.windows:
+    # Action: generate hardened guest VM one-liner
+    if action == "oneliner":
+        if getattr(args, "windows", False):
             is_win = True
-        elif args.linux:
+        elif getattr(args, "linux", False):
             is_win = False
         else:
-            choice = input("Guest OS inside CyberPatriot VM — [1] Linux (Ubuntu/Debian/Mint) or [2] Windows [1]: ").strip()
+            choice = input("Target OS for Tailscale one-liner — [1] Linux or [2] Windows [1]: ").strip()
             is_win = choice == "2" or choice.lower().startswith("w")
-        use_ts = bool(getattr(args, "tailscale", False))
-        _print_cyberpatriot_oneliner(pubkey, is_windows=is_win, with_tailscale=use_ts)
-        if use_ts:
-            log_info("Once it prints `VMSSH_TAILSCALE_CONNECT: user@100.x.y.z`, connect with:")
-            log_info("  vmssh add cpat1 <user@100.x.y.z> -i ~/.ssh/vmssh_ed25519 --identities-only && vmssh cpat1")
-            log_info("  (or run `vmssh sync --tailscale` if Tailscale is also installed on this machine)")
-        else:
-            log_info("Once it prints `VMSSH_CONNECT: user@ip`, connect with: `vmssh add cpat1 <user@ip> -i ~/.ssh/vmssh_ed25519 --identities-only && vmssh cpat1`")
+        oneliner = build_tailscale_oneliner(
+            is_windows=is_win,
+            authkey=authkey,
+            hostname=hostname,
+            enable_ssh=enable_ssh,
+            qr=qr,
+        )
+        copied = copy_to_clipboard(oneliner)
+        os_label = "Windows (PowerShell as Administrator)" if is_win else "Linux (Bash)"
+        log_ok(f"Hardened Tailscale install + login one-liner for {os_label}:")
+        print()
+        print(oneliner)
+        print()
+        if copied:
+            log_info("Copied to your clipboard! Paste it into the target machine and press Enter.")
         return 0
 
-    # Save any --scan directory to config so future sync/ls commands find it automatically
-    extra_dirs: List[Path] = []
-    if args.scan:
-        scan_p = Path(args.scan).expanduser().resolve()
-        if scan_p.is_dir():
-            extra_dirs.append(scan_p)
-            vm_dirs = list(cfg.get("vm_dirs", []))
-            if str(scan_p) not in vm_dirs:
-                vm_dirs.append(str(scan_p))
-                cfg["vm_dirs"] = vm_dirs
-                save_config(cfg)
-                log_ok(f"Saved VM scan directory: {scan_p}")
+    # Check for macOS dual-install conflicts early
+    for warn in detect_tailscale_conflicts():
+        log_warn(warn)
+
+    # Action: status
+    if action == "status":
+        ts_bin = find_tailscale_bin()
+        if not ts_bin:
+            log_warn("Tailscale is not installed. Run `vmssh tailscale` to install and log in automatically.")
+            return 1
+        st = get_tailscale_status(ts_bin)
+        print(c_bold("Tailscale Status"))
+        _print_tailscale_summary(ts_bin, st)
+        if not st["daemon_up"]:
+            log_info("Run `vmssh tailscale` to start the daemon and connect.")
+            return 1
+        if st["state"] == "NeedsLogin":
+            log_info("Run `vmssh tailscale login` to sign in.")
+        elif st["state"] == "Stopped":
+            log_info("Run `vmssh tailscale up` to reconnect.")
+        elif st["state"] == "NeedsMachineAuth":
+            log_warn("This device is waiting for approval in your Tailscale Admin Console (https://login.tailscale.com/admin/machines).")
+        return 0 if st["state"] == "Running" else 1
+
+    # Action: logout / down
+    if action in ("logout", "down"):
+        ts_bin = find_tailscale_bin()
+        if not ts_bin:
+            log_warn("Tailscale is not installed.")
+            return 1
+        sub_cmd = "logout" if action == "logout" else "down"
+        cmd = [ts_bin, sub_cmd]
+        if IS_LINUX and hasattr(os, "geteuid") and os.geteuid() != 0 and shutil.which("sudo"):
+            cmd = ["sudo"] + cmd
+        res = subprocess.run(cmd)
+        if res.returncode == 0:
+            log_ok(f"Tailscale `{sub_cmd}` completed.")
         else:
-            log_warn(f"Scan directory does not exist: {scan_p}")
+            log_fail(f"Tailscale `{sub_cmd}` exited with code {res.returncode}.")
+        return res.returncode
 
-    # If user passed a direct .vmx file or directory as target, handle it cleanly
-    target_arg = (args.target or "").strip()
-    direct_vmx: Optional[Path] = None
-    if target_arg:
-        tp = Path(target_arg).expanduser()
-        if tp.is_file() and tp.suffix.lower() == ".vmx":
-            direct_vmx = tp.resolve()
-        elif tp.is_dir():
-            extra_dirs.append(tp.resolve())
-            target_arg = ""
+    # Actions: setup (default), install, login / up
+    ts_bin = find_tailscale_bin()
+    if ts_bin:
+        log_ok(f"Tailscale CLI found: {ts_bin}")
+    else:
+        log_info("Tailscale is not installed yet — installing now...")
+        ts_bin = install_tailscale()
+        if not ts_bin:
+            return 1
+        log_ok(f"Tailscale installed: {ts_bin}")
 
-    log_info("Scanning for VMware / CyberPatriot VMs (running + stopped) ...")
-    vms = discover_vms(cfg, include_stopped=True, probe_ssh=True, wait_ip=False)
+    st = ensure_tailscale_daemon(ts_bin, wait_secs=20.0)
+    if not st["daemon_up"]:
+        log_fail("Tailscale daemon did not become ready in time.")
+        if st["error"]:
+            log_info(f"Details: {st['error']}")
+        if IS_MACOS:
+            log_info("On macOS: open Tailscale from Applications, approve the System/Network Extension if prompted, then re-run `vmssh tailscale`.")
+        elif IS_LINUX:
+            log_info("On Linux: check `sudo systemctl status tailscaled` (or start `sudo tailscaled` in containers/WSL).")
+        elif IS_WINDOWS:
+            log_info("On Windows: start the 'Tailscale' Windows service or open Tailscale from the Start Menu, then re-run `vmssh tailscale`.")
+        return 1
 
-    # Also include any .vmx found in extra_dirs or direct_vmx not already discovered
-    known_vmxs = {os.path.normcase(os.path.normpath(v.vmx_path)) for v in vms if v.vmx_path}
-    extra_vmxs: List[Path] = []
-    if direct_vmx:
-        extra_vmxs.append(direct_vmx)
-    if extra_dirs:
-        extra_vmxs.extend(discover_inventory_vmx(cfg, extra_dirs=extra_dirs))
-    for ep in extra_vmxs:
-        norm = os.path.normcase(os.path.normpath(str(ep)))
-        if norm not in known_vmxs:
-            known_vmxs.add(norm)
-            meta = parse_vmx(ep)
-            vms.append(
-                HostEntry(
-                    alias=sanitize_alias(meta["display_name"]),
-                    user=str(cfg.get("default_user") or ""),
-                    port=22,
-                    identity_file=str(key_path),
-                    source="vmware",
-                    description=meta["display_name"],
-                    display_name=meta["display_name"],
-                    vmx_path=str(ep),
-                    guest_os=meta["guest_os"],
-                    is_windows=meta["is_windows"],
-                    running=False,
-                    macs=meta["macs"],
-                )
-            )
+    log_ok(f"Tailscale daemon is running (state: {st['state']}).")
 
-    # Sort: CyberPatriot VMs first, then running VMs, then alphabetical
-    vms.sort(key=lambda v: (0 if _is_cyberpatriot_vm(v) else 1, 0 if v.running else 1, v.alias))
-
-    if not vms:
-        log_warn("No VMware .vmx files found in standard, Desktop, Downloads, or CyberPatriot folders.")
-        print()
-        print("  [1] Enter the folder or .vmx path of your CyberPatriot VM")
-        print("  [2] Generate a copy-paste SSH setup one-liner to run inside the VM (no vmrun needed)")
-        print("  [3] Enter the VM's user@ip directly")
-        choice = input("\nChoose [1/2/3] (default 2): ").strip() or "2"
-        if choice == "1":
-            p_raw = input("Folder or .vmx path: ").strip().strip('"').strip("'")
-            if not p_raw:
-                return 1
-            args.target = p_raw
-            return cmd_cyberpatriot(args, cfg)
-        if choice == "3":
-            raw_target = input("Enter user@ip (e.g. cyberpatriot@192.168.100.128): ").strip()
-            if not raw_target:
-                return 1
-            return _save_and_connect_cpat_target(
-                raw_target, key_path, cfg, default_alias="cpat1",
-                no_connect=args.no_connect, relay_port=getattr(args, "relay_port", 2222) or 2222,
-            )
-        # Default: choice == "2"
-        os_choice = input("Guest OS — [1] Linux or [2] Windows [1]: ").strip()
-        _print_cyberpatriot_oneliner(pubkey, is_windows=(os_choice == "2" or os_choice.lower().startswith("w")))
-        raw_conn = input("After pasting in the VM, enter the printed `user@ip` (or press Enter to finish): ").strip()
-        if raw_conn:
-            return _save_and_connect_cpat_target(
-                raw_conn, key_path, cfg, default_alias="cpat1",
-                no_connect=args.no_connect, relay_port=getattr(args, "relay_port", 2222) or 2222,
-            )
+    if action == "install":
+        _print_tailscale_summary(ts_bin, st)
+        if st["state"] != "Running":
+            log_info("Next step: run `vmssh tailscale login` to sign in.")
         return 0
 
-    # Select VM
-    vm: Optional[HostEntry] = None
-    if direct_vmx:
-        norm_d = os.path.normcase(os.path.normpath(str(direct_vmx)))
-        vm = next((v for v in vms if v.vmx_path and os.path.normcase(os.path.normpath(v.vmx_path)) == norm_d), None)
-    elif target_arg:
-        vm = resolve_single_host(vms, target_arg, cfg=cfg, allow_adhoc=False)
+    # Determine whether we need to run `tailscale up`
+    needs_up = (
+        st["state"] != "Running"
+        or bool(authkey)
+        or bool(hostname)
+        or enable_ssh
+        or reauth
+        or reset
+    )
+    if not needs_up:
+        log_ok("Already logged in and connected to Tailscale!")
+        _print_tailscale_summary(ts_bin, st)
+    else:
+        rc, st = run_tailscale_login(
+            ts_bin,
+            authkey=authkey,
+            hostname=hostname,
+            enable_ssh=enable_ssh,
+            qr=qr,
+            reauth=reauth,
+            reset=reset,
+        )
+        if rc != 0:
+            log_fail(f"Tailscale login did not complete cleanly (exit code {rc}).")
+            _print_tailscale_summary(ts_bin, st)
+            return rc or 1
 
-    if vm is None:
-        print()
-        print(f"Found {len(vms)} VMware VM(s):")
-        for idx, v in enumerate(vms, 1):
-            state = "RUNNING" if v.running else "STOPPED"
-            ssh_st = "SSH OK" if v.ssh_open else ("NO SSH" if v.ip else "NO IP")
-            os_lbl = "Windows" if v.is_windows else (v.guest_os or "Linux")
-            ip_lbl = v.ip or "-"
-            cp_tag = " [CyberPatriot]" if _is_cyberpatriot_vm(v) else ""
-            print(f"  [{idx}] {v.alias:<28} {state:<8} {ssh_st:<7} {ip_lbl:<16} ({os_lbl}){cp_tag}")
-        print()
-        if len(vms) == 1:
-            vm = vms[0]
-            log_info(f"Auto-selected '{vm.alias}'")
-        else:
-            pick = input(f"Pick a VM [1-{len(vms)}] (default 1): ").strip() or "1"
-            if pick.isdigit() and 1 <= int(pick) <= len(vms):
-                vm = vms[int(pick) - 1]
-            else:
-                vm = resolve_single_host(vms, pick, cfg=cfg, allow_adhoc=False)
-                if not vm:
-                    return 1
+        if st["state"] == "NeedsMachineAuth":
+            log_warn("Signed in, but your tailnet requires admin approval for new devices.")
+            log_info("Approve this machine at https://login.tailscale.com/admin/machines, then run `vmssh tailscale status`.")
+            _print_tailscale_summary(ts_bin, st)
+            return 0
 
-    vmrun_path = find_vmrun(cfg)
-    provider = detect_provider(vmrun_path, cfg)
-
-    # Step 1: Boot VM if stopped
-    if not vm.running:
-        ans = input(f"'{vm.alias}' is STOPPED. Start it now? [Y/n]: ").strip().lower()
-        if ans in ("", "y", "yes"):
-            if not vmrun_path:
-                log_warn("vmrun not found — please start the VM manually in VMware, then press Enter.")
-                input("Press Enter once the VM has booted ...")
-            else:
-                log_info(f"Starting '{vm.alias}' via vmrun ...")
-                res = run_vmrun(vmrun_path, provider, ["start", vm.vmx_path], timeout=60.0)
-                if res.returncode != 0 and not IS_MACOS:
-                    alt_prov = "player" if provider == "ws" else "ws"
-                    res = run_vmrun(vmrun_path, alt_prov, ["start", vm.vmx_path], timeout=60.0)
-                    if res.returncode == 0:
-                        provider = alt_prov
-                if res.returncode != 0:
-                    log_warn(f"vmrun start failed ({(res.stderr or res.stdout).strip()}). Start it in VMware GUI and press Enter.")
-                    input("Press Enter once the VM has booted ...")
-                else:
-                    log_ok(f"Started '{vm.alias}'. Waiting for guest IP ...")
-            vm.running = True
-            resolve_ip_for_vm(vm, vmrun_path, provider, read_vmware_dhcp_leases(), read_arp_table(), None, wait_ip=True)
-
-    # Step 2: Ensure IP is known
-    if not vm.ip:
-        resolve_ip_for_vm(vm, vmrun_path, provider, read_vmware_dhcp_leases(), read_arp_table(), None, wait_ip=False)
-
-    if not vm.ip:
-        log_warn(f"Could not auto-detect IP for '{vm.alias}' (VMware Tools may not be running yet).")
-        ip_hint = "ipconfig" if vm.is_windows else "hostname -I"
-        log_info(f"Option A: Check the VM's IP by running `{ip_hint}` inside the VM.")
-        log_info("Option B: Type `oneliner` below to get a copy-paste script that installs SSH AND prints the IP.")
-        raw_ip = input("Enter VM IP (or `user@ip`, or `oneliner`): ").strip()
-        if raw_ip.lower() == "oneliner":
-            _print_cyberpatriot_oneliner(pubkey, is_windows=vm.is_windows)
-            raw_ip = input("After pasting in the VM, enter the printed `user@ip` or IP: ").strip()
-        if "@" in raw_ip:
-            u_part, ip_part = raw_ip.split("@", 1)
-            if u_part:
-                vm.user = u_part
-            raw_ip = ip_part
-        if is_usable_ip(raw_ip):
-            vm.ip = raw_ip
-            vm.ip_source = "static"
-            _save_vm_override(cfg, vm, ip=raw_ip, user=vm.user or None)
-        else:
-            log_fail("A valid IP address is required to connect over SSH.")
+        if st["state"] != "Running":
+            log_warn(f"Tailscale finished with state '{st['state']}'. Check status with `vmssh tailscale status`.")
+            _print_tailscale_summary(ts_bin, st)
             return 1
 
-    # Step 3: Probe SSH port 22; if closed, guide through bootstrapping SSH
-    ssh_ok, lat, _, _ = probe_ssh_endpoint(vm.ip, vm.port, timeout=1.5, grab_banner=False)
-    vm.ssh_open = ssh_ok
-    vm.latency_ms = lat
+        log_ok("Tailscale is installed, logged in, and connected!")
+        _print_tailscale_summary(ts_bin, st)
 
-    if not vm.ssh_open:
-        log_warn(f"Port {vm.port} (SSH) is closed on {vm.alias} ({vm.ip}). CyberPatriot VMs usually need OpenSSH enabled first.")
-        print()
-        if vmrun_path:
-            print("  [1] Auto-install & enable SSH via vmrun (prompts for VM username + password)")
-            print("  [2] Copy-paste one-liner into the VM console (works without VMware Tools)")
-            print("  [3] Skip and try SSH anyway")
-            b_choice = input("\nChoose [1/2/3] (default 1): ").strip() or "1"
+    # Optionally sync Tailscale peers into SSH config so `vmssh <peer>` / `ssh <peer>` works right away
+    if not no_sync and st["state"] == "Running":
+        ts_hosts = discover_tailscale_hosts(cfg)
+        if ts_hosts:
+            sync_ssh_config(ts_hosts, cfg, quiet=True)
+            log_ok(f"Synced {len(ts_hosts)} online Tailscale peer(s) to SSH config (run `vmssh ls --tailscale` to view).")
         else:
-            print("  [2] Copy-paste one-liner into the VM console")
-            print("  [3] Skip and try SSH anyway")
-            b_choice = input("\nChoose [2/3] (default 2): ").strip() or "2"
+            log_info("No other online Tailscale peers found yet (run `vmssh sync --tailscale` once another device joins).")
+    return 0
 
-        if b_choice == "1" and vmrun_path:
-            default_guest = args.user or vm.user or ("Administrator" if vm.is_windows else "cyberpatriot")
-            guest_user = input(f"Guest username inside '{vm.alias}' [{default_guest}]: ").strip() or default_guest
-            vm.user = guest_user
-            bs_ns = argparse.Namespace(
-                target=vm.alias, mode="vmrun", user=guest_user, key=str(key_path),
-                linux=not vm.is_windows, windows=vm.is_windows,
+
+# ---------------------------------------------------------------------------
+# AI Agent Integration: VM Primitives, Built-in MCP Server & Client Setup
+# ---------------------------------------------------------------------------
+
+_AGENT_OS_CACHE: Dict[str, bool] = {}
+
+AGENT_READONLY_TOOLS: Set[str] = {
+    "vm_list",
+    "vm_inspect",
+    "vm_read_file",
+    "vm_list_dir",
+    "vm_grep",
+    "vm_bg_status",
+    "vm_bg_logs",
+    "vm_tunnel_list",
+    "vm_fix",
+}
+
+
+def agent_audit_log_path() -> Path:
+    override = os.environ.get("VMSSH_AGENT_AUDIT_LOG")
+    if override:
+        return Path(override).expanduser()
+    return vmssh_config_dir() / "agent-audit.jsonl"
+
+
+def append_agent_audit(
+    tool: str,
+    host: str = "",
+    ok: bool = True,
+    summary: str = "",
+    duration_ms: Optional[float] = None,
+    error: str = "",
+    log_path: Optional[Path] = None,
+) -> None:
+    if os.environ.get("VMSSH_AGENT_NO_AUDIT") == "1":
+        return
+    path = log_path or agent_audit_log_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "tool": tool,
+            "host": host,
+            "ok": bool(ok),
+            "duration_ms": round(duration_ms, 1) if duration_ms is not None else None,
+            "summary": summary[:300],
+            "error": error[:300] if error else "",
+        }
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def read_agent_audit(
+    limit: int = 30,
+    host_filter: str = "",
+    log_path: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    path = log_path or agent_audit_log_path()
+    if not path.is_file():
+        return []
+    entries: List[Dict[str, Any]] = []
+    hf = host_filter.strip().lower()
+    try:
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+                if isinstance(obj, dict):
+                    if hf and str(obj.get("host", "")).lower() != hf:
+                        continue
+                    entries.append(obj)
+            except json.JSONDecodeError:
+                continue
+    except OSError:
+        return []
+    if limit > 0:
+        return entries[-limit:]
+    return entries
+
+
+def _ps_encode(script: str) -> str:
+    return base64.b64encode(script.encode("utf-16le")).decode("ascii")
+
+
+def _ps_quote(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
+
+
+def _ps_cmd(script: str) -> str:
+    header = "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;"
+    return f"powershell -NoProfile -NonInteractive -EncodedCommand {_ps_encode(header + script)}"
+
+
+def _truncate_text(text: str, max_bytes: int) -> Tuple[str, bool]:
+    if not max_bytes or max_bytes <= 0:
+        return text, False
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return text, False
+    clipped = raw[:max_bytes].decode("utf-8", errors="ignore")
+    omitted = len(raw) - max_bytes
+    return f"{clipped}\n... [truncated {omitted} bytes]", True
+
+
+def _is_host_windows(host: HostEntry) -> bool:
+    if host.is_windows:
+        return True
+    if host.alias in _AGENT_OS_CACHE:
+        return _AGENT_OS_CACHE[host.alias]
+    if host.ssh_banner and "windows" in host.ssh_banner.lower():
+        _AGENT_OS_CACHE[host.alias] = True
+        return True
+    return False
+
+
+def filter_hosts_for_agent(
+    hosts: Sequence[HostEntry],
+    allow_spec: Optional[str],
+    cfg: Optional[Dict[str, Any]] = None,
+) -> List[HostEntry]:
+    """Restrict hosts to an explicit allowlist spec (aliases, `@tag`, `source:<src>`, comma-separated)."""
+    spec = (allow_spec or "").strip()
+    if not spec or spec.lower() == "all" or spec == "*":
+        return list(hosts)
+
+    allowed: List[HostEntry] = []
+    seen: Set[str] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        low = part.lower()
+        matched: List[HostEntry] = []
+        if low.startswith("@") and "@" not in part[1:]:
+            tag = low[1:]
+            matched = [h for h in hosts if tag in [t.lower() for t in h.tags]]
+        elif low.startswith("tag:"):
+            tag = low[4:]
+            matched = [h for h in hosts if tag in [t.lower() for t in h.tags]]
+        elif low.startswith("source:"):
+            src = low[7:]
+            matched = [h for h in hosts if h.source.lower() == src]
+        else:
+            matched = [
+                h for h in hosts
+                if h.alias.lower() == low
+                or low in [a.lower() for a in h.extra_aliases]
+            ]
+            if not matched:
+                matched = match_hosts(hosts, part)
+        for h in matched:
+            key = h.alias.lower()
+            if key not in seen:
+                seen.add(key)
+                allowed.append(h)
+    return allowed
+
+
+def resolve_agent_host(
+    host_query: str,
+    cfg: Dict[str, Any],
+    allow_spec: Optional[str] = None,
+    include_stopped: bool = False,
+    include_tailscale: bool = False,
+) -> Tuple[Optional[HostEntry], str]:
+    """Resolve a single host cleanly for agent operations without interactive prompts."""
+    q = (host_query or "").strip()
+    if not q:
+        return None, "Host alias is required. Call `vm_list` to see available VMs/hosts."
+
+    all_hosts = discover_all_hosts(
+        cfg,
+        include_stopped=include_stopped,
+        probe_ssh=False,
+        include_tailscale=include_tailscale,
+    )
+    restricted = bool((allow_spec or "").strip() and (allow_spec or "").strip().lower() not in ("all", "*"))
+    pool = filter_hosts_for_agent(all_hosts, allow_spec, cfg=cfg) if restricted else all_hosts
+
+    matches = match_hosts(pool, q)
+    if len(matches) == 1:
+        return matches[0], ""
+    if len(matches) > 1:
+        # Prefer exact alias match before reporting ambiguity
+        exact = [m for m in matches if m.alias.lower() == q.lower()]
+        if len(exact) == 1:
+            return exact[0], ""
+        names = ", ".join(m.alias for m in matches[:8])
+        return None, f"Ambiguous host '{q}' matched multiple hosts: {names}. Specify an exact alias."
+
+    if not restricted and looks_like_direct_host(q):
+        return make_adhoc_host(q, cfg), ""
+
+    if restricted:
+        allowed_names = ", ".join(h.alias for h in pool[:10]) or "(none)"
+        return None, f"Host '{q}' is not in the agent allowlist ({allow_spec}). Allowed hosts: {allowed_names}"
+    return None, f"No host matched '{q}'. Run `vm_list` or `vm_sync` to discover available VMs."
+
+
+def _build_agent_ssh_cmd(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    user_override: Optional[str] = None,
+    connect_timeout: int = 10,
+) -> List[str]:
+    extra: List[str] = [
+        "-o", "BatchMode=yes",
+        "-o", f"ConnectTimeout={int(connect_timeout)}",
+        "-o", "NumberOfPasswordPrompts=0",
+        "-o", "LogLevel=ERROR",
+    ]
+    if host.source in ("config", "managed", "adhoc", "tailscale"):
+        strict_mode = cfg.get("strict_host_key_checking", "accept-new")
+        extra.extend(["-o", f"StrictHostKeyChecking={strict_mode}"])
+    if not IS_WINDOWS and cfg.get("control_master", True) and os.environ.get("VMSSH_NO_MUX") != "1":
+        extra.extend([
+            "-o", "ControlMaster=auto",
+            "-o", "ControlPath=/tmp/vmssh-%C",
+            "-o", "ControlPersist=180",
+        ])
+    return _build_ssh_cmd_for_host(
+        host,
+        cfg,
+        user_override=user_override,
+        extra_opts=extra,
+    )
+
+
+def _format_remote_exec_command(
+    command: str,
+    is_windows: bool,
+    cwd: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    shell: str = "auto",
+    non_interactive: bool = True,
+) -> str:
+    sh_mode = (shell or "auto").lower()
+    use_win = is_windows or sh_mode in ("powershell", "ps", "cmd")
+
+    if use_win:
+        if sh_mode == "cmd":
+            parts: List[str] = []
+            if env:
+                for k, v in env.items():
+                    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+                        parts.append(f"set {k}={v}")
+            if cwd:
+                parts.append(f'cd /d "{cwd}"')
+            parts.append(command)
+            return " && ".join(parts)
+
+        ps_lines: List[str] = []
+        if env:
+            for k, v in env.items():
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+                    ps_lines.append(f"$env:{k}={_ps_quote(str(v))}")
+        if cwd:
+            ps_lines.append(f"Set-Location -LiteralPath {_ps_quote(cwd)}")
+        ps_lines.append(command)
+        return _ps_cmd("\n".join(ps_lines))
+
+    # POSIX (Linux / macOS / BSD)
+    if not cwd and not env and not non_interactive and sh_mode == "auto":
+        return command
+
+    prefix_lines: List[str] = []
+    if non_interactive:
+        prefix_lines.append(
+            "export DEBIAN_FRONTEND=noninteractive GIT_TERMINAL_PROMPT=0 PAGER=cat GIT_PAGER=cat"
+        )
+    if env:
+        for k, v in env.items():
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+                prefix_lines.append(f"export {k}={shlex.quote(str(v))}")
+    if cwd:
+        prefix_lines.append(f"cd {shlex.quote(cwd)} || exit $?")
+    prefix_lines.append(command)
+    body = "\n".join(prefix_lines)
+    interp = "bash" if sh_mode == "bash" else "sh"
+    return f"{interp} -c {shlex.quote(body)}"
+
+
+def agent_exec_on_host(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    command: str,
+    cwd: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    stdin_data: Optional[str] = None,
+    timeout: float = 60.0,
+    max_output_bytes: int = 100_000,
+    shell: str = "auto",
+    non_interactive: bool = True,
+    user_override: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Execute a non-interactive command on a VM/host and return a structured result dict."""
+    t0 = time.monotonic()
+    if not host.hostname:
+        return {
+            "ok": False,
+            "host": host.alias,
+            "hostname": "",
+            "exit_code": 1,
+            "stdout": "",
+            "stderr": "No IP/hostname resolved for this host. Is the VM booted?",
+            "duration_ms": 0.0,
+            "timed_out": False,
+            "truncated": False,
+        }
+
+    is_win = _is_host_windows(host)
+    remote_cmd = _format_remote_exec_command(
+        command,
+        is_windows=is_win,
+        cwd=cwd,
+        env=env,
+        shell=shell,
+        non_interactive=non_interactive,
+    )
+    ssh_cmd = _build_agent_ssh_cmd(host, cfg, user_override=user_override)
+    ssh_cmd.append(remote_cmd)
+
+    try:
+        res = subprocess.run(
+            ssh_cmd,
+            input=stdin_data if stdin_data is not None else "",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=float(timeout),
+        )
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        out, out_trunc = _truncate_text(res.stdout or "", max_output_bytes)
+        err, err_trunc = _truncate_text(res.stderr or "", max_output_bytes)
+        return {
+            "ok": res.returncode == 0,
+            "host": host.alias,
+            "hostname": host.hostname,
+            "exit_code": res.returncode,
+            "stdout": out,
+            "stderr": err,
+            "duration_ms": round(elapsed_ms, 1),
+            "timed_out": False,
+            "truncated": out_trunc or err_trunc,
+        }
+    except subprocess.TimeoutExpired as exc:
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        raw_out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        raw_err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        out, out_trunc = _truncate_text(raw_out, max_output_bytes)
+        err_msg = (raw_err + ("\n" if raw_err else "") + f"Command timed out after {timeout}s").strip()
+        err, err_trunc = _truncate_text(err_msg, max_output_bytes)
+        return {
+            "ok": False,
+            "host": host.alias,
+            "hostname": host.hostname,
+            "exit_code": 124,
+            "stdout": out,
+            "stderr": err,
+            "duration_ms": round(elapsed_ms, 1),
+            "timed_out": True,
+            "truncated": out_trunc or err_trunc,
+        }
+    except Exception as exc:
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        return {
+            "ok": False,
+            "host": host.alias,
+            "hostname": host.hostname,
+            "exit_code": 1,
+            "stdout": "",
+            "stderr": str(exc),
+            "duration_ms": round(elapsed_ms, 1),
+            "timed_out": False,
+            "truncated": False,
+        }
+
+
+def _parse_kv_lines(text: str) -> Dict[str, str]:
+    data: Dict[str, str] = {}
+    for line in text.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            k = k.strip()
+            if k:
+                data[k] = v.strip()
+    return data
+
+
+def agent_inspect_host(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    """Collect a compact, single-round-trip environment snapshot of a VM for an agent."""
+    t0 = time.monotonic()
+    is_win = _is_host_windows(host)
+
+    posix_probe = (
+        "echo OS=$(uname -s 2>/dev/null || echo unknown)\n"
+        "echo KERNEL=$(uname -r 2>/dev/null || echo unknown)\n"
+        "echo ARCH=$(uname -m 2>/dev/null || echo unknown)\n"
+        "echo HOSTNAME=$(hostname 2>/dev/null || echo unknown)\n"
+        "echo USER=$(whoami 2>/dev/null || id -un 2>/dev/null || echo unknown)\n"
+        "echo UID=$(id -u 2>/dev/null || echo '')\n"
+        "echo GROUPS=$(id -Gn 2>/dev/null || echo '')\n"
+        "echo HOME=$HOME\n"
+        "echo PWD=$(pwd 2>/dev/null || echo '')\n"
+        "echo SHELL=${SHELL:-}\n"
+        "if [ -f /etc/os-release ]; then\n"
+        "  DISTRO=$(. /etc/os-release 2>/dev/null && printf '%s' \"${PRETTY_NAME:-$NAME}\")\n"
+        "else\n"
+        "  DISTRO=$(sw_vers -productName 2>/dev/null || uname -s)\n"
+        "fi\n"
+        "echo DISTRO=$DISTRO\n"
+        "if [ \"$(id -u 2>/dev/null)\" = '0' ]; then\n"
+        "  echo SUDO=root\n"
+        "elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then\n"
+        "  echo SUDO=nopasswd\n"
+        "elif command -v sudo >/dev/null 2>&1; then\n"
+        "  echo SUDO=password_required\n"
+        "else\n"
+        "  echo SUDO=none\n"
+        "fi\n"
+        "echo CPUS=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo '')\n"
+        "echo MEM=$(free -h 2>/dev/null | awk '/^Mem:/ {print $2\" total, \"$7\" avail\"}' || echo '')\n"
+        "echo DISK=$(df -h / 2>/dev/null | awk 'NR==2 {print $2\" total, \"$4\" avail (\"$5\" used)\"}' || echo '')\n"
+        "echo IPS=$(hostname -I 2>/dev/null || ipconfig getifaddr en0 2>/dev/null || echo '')\n"
+        "TOOLS=''\n"
+        "for t in python3 python git docker tmux systemctl apt apt-get dnf yum brew curl wget rg jq node npm go gcc make ufw; do\n"
+        "  if command -v \"$t\" >/dev/null 2>&1; then TOOLS=\"$TOOLS $t\"; fi\n"
+        "done\n"
+        "echo TOOLS=${TOOLS# }\n"
+    )
+
+    win_probe = (
+        "$os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue;"
+        "$cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue;"
+        "$disk = Get-PSDrive C -ErrorAction SilentlyContinue;"
+        "$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator);"
+        "$tools = @('python','python3','git','docker','curl','rg','node','npm','go','winget','choco','pwsh') | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue };"
+        "$ips = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | Select-Object -ExpandProperty IPAddress) -join ' ';"
+        "Write-Output 'OS=Windows';"
+        "Write-Output ('DISTRO=' + ($os.Caption -as [string]));"
+        "Write-Output ('KERNEL=' + ($os.Version -as [string]));"
+        "Write-Output ('ARCH=' + $env:PROCESSOR_ARCHITECTURE);"
+        "Write-Output ('HOSTNAME=' + $env:COMPUTERNAME);"
+        "Write-Output ('USER=' + $env:USERNAME);"
+        "Write-Output ('HOME=' + $env:USERPROFILE);"
+        "Write-Output ('PWD=' + (Get-Location).Path);"
+        "Write-Output ('SUDO=' + ($(if ($isAdmin) {'admin'} else {'standard'})));"
+        "Write-Output ('CPUS=' + $env:NUMBER_OF_PROCESSORS);"
+        "if ($os) { Write-Output ('MEM=' + [math]::Round($os.TotalVisibleMemorySize/1MB,1) + 'G total, ' + [math]::Round($os.FreePhysicalMemory/1MB,1) + 'G avail') };"
+        "if ($disk) { Write-Output ('DISK=' + [math]::Round(($disk.Used+$disk.Free)/1GB,1) + 'G total, ' + [math]::Round($disk.Free/1GB,1) + 'G avail') };"
+        "Write-Output ('IPS=' + $ips);"
+        "Write-Output ('TOOLS=' + ($tools -join ' '));"
+    )
+
+    if is_win:
+        res = agent_exec_on_host(host, cfg, win_probe, timeout=timeout, shell="powershell", non_interactive=False)
+    else:
+        b64_probe = base64.b64encode(posix_probe.encode("utf-8")).decode("ascii")
+        res = agent_exec_on_host(
+            host,
+            cfg,
+            f"echo {b64_probe} | (base64 -d 2>/dev/null || base64 -D) | sh",
+            timeout=timeout,
+            shell="auto",
+            non_interactive=False,
+        )
+        # Auto-fallback to Windows PowerShell if host turned out to be Windows OpenSSH
+        if not res["ok"] or "OS=" not in res["stdout"]:
+            win_res = agent_exec_on_host(host, cfg, win_probe, timeout=timeout, shell="powershell", non_interactive=False)
+            if win_res["ok"] and "OS=Windows" in win_res["stdout"]:
+                is_win = True
+                _AGENT_OS_CACHE[host.alias] = True
+                res = win_res
+
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    if not res["ok"]:
+        return {
+            "ok": False,
+            "host": host.alias,
+            "hostname": host.hostname or "",
+            "source": host.source,
+            "tags": host.tags,
+            "error": res["stderr"] or f"SSH probe exited {res['exit_code']}",
+            "hint": f"Run `vm_fix` (or `vmssh fix {host.alias} --fix`) to diagnose SSH issues.",
+            "duration_ms": round(elapsed_ms, 1),
+        }
+
+    kv = _parse_kv_lines(res["stdout"])
+    detected_win = is_win or kv.get("OS", "").lower().startswith("win")
+    _AGENT_OS_CACHE[host.alias] = detected_win
+
+    return {
+        "ok": True,
+        "host": host.alias,
+        "hostname": host.hostname or "",
+        "port": host.port,
+        "source": host.source,
+        "tags": host.tags,
+        "is_windows": detected_win,
+        "can_snapshot": bool(host.vmx_path),
+        "vmx_path": host.vmx_path,
+        "os": kv.get("OS", "Windows" if detected_win else "Linux"),
+        "distro": kv.get("DISTRO", ""),
+        "kernel": kv.get("KERNEL", ""),
+        "arch": kv.get("ARCH", ""),
+        "remote_hostname": kv.get("HOSTNAME", ""),
+        "user": kv.get("USER", host.user),
+        "uid": kv.get("UID", ""),
+        "groups": [g for g in kv.get("GROUPS", "").split() if g],
+        "sudo": kv.get("SUDO", ""),
+        "home": kv.get("HOME", ""),
+        "cwd": kv.get("PWD", ""),
+        "shell": kv.get("SHELL", "powershell" if detected_win else ""),
+        "cpus": kv.get("CPUS", ""),
+        "memory": kv.get("MEM", ""),
+        "disk": kv.get("DISK", ""),
+        "ips": [ip for ip in kv.get("IPS", "").split() if ip],
+        "tools": [t for t in kv.get("TOOLS", "").split() if t],
+        "duration_ms": round(elapsed_ms, 1),
+    }
+
+
+def agent_read_file(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    path: str,
+    start_line: int = 1,
+    end_line: Optional[int] = None,
+    max_bytes: int = 100_000,
+    sudo: bool = False,
+    timeout: float = 30.0,
+) -> Dict[str, Any]:
+    """Read a remote text file with optional 1-indexed line range and safe byte cap."""
+    if not path or not path.strip():
+        return {"ok": False, "host": host.alias, "error": "File path is required."}
+    start_n = max(1, int(start_line or 1))
+    end_n = int(end_line) if end_line is not None else 0
+    if end_n and end_n < start_n:
+        return {"ok": False, "host": host.alias, "path": path, "error": f"end_line ({end_n}) must be >= start_line ({start_n})."}
+
+    is_win = _is_host_windows(host)
+    if is_win:
+        ps = (
+            f"$p = {_ps_quote(path)};"
+            "if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { Write-Error \"File not found: $p\"; exit 2 };"
+            "$fi = Get-Item -LiteralPath $p;"
+            "$lines = @(Get-Content -LiteralPath $p -Encoding UTF8);"
+            "$total = $lines.Count;"
+            f"$s = {start_n}; $e = {end_n};"
+            "if ($e -le 0 -or $e -gt $total) { $e = $total };"
+            "Write-Output (\"VMSSH_META:\" + $fi.Length + \":\" + $total);"
+            "if ($total -gt 0 -and $s -le $total) { $lines[($s-1)..($e-1)] -join \"`n\" }"
+        )
+        res = agent_exec_on_host(host, cfg, ps, timeout=timeout, max_output_bytes=0, shell="powershell", non_interactive=False)
+    else:
+        path_b64 = base64.b64encode(path.encode("utf-8")).decode("ascii")
+        read_cmd = "sudo -n cat" if sudo else "cat"
+        test_cmd = "sudo -n test" if sudo else "test"
+        script = (
+            f"P=$(printf '%s' {path_b64} | (base64 -d 2>/dev/null || base64 -D))\n"
+            f"if ! {test_cmd} -f \"$P\"; then echo \"File not found: $P\" >&2; exit 2; fi\n"
+            f"SZ=$({read_cmd} \"$P\" | wc -c | tr -d ' ')\n"
+            f"TL=$({read_cmd} \"$P\" | wc -l | tr -d ' ')\n"
+            "printf 'VMSSH_META:%s:%s\\n' \"$SZ\" \"$TL\"\n"
+            f"if [ {end_n} -gt 0 ]; then\n"
+            f"  {read_cmd} \"$P\" | sed -n '{start_n},{end_n}p'\n"
+            "else\n"
+            f"  {read_cmd} \"$P\" | tail -n +{start_n}\n"
+            "fi\n"
+        )
+        b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+        res = agent_exec_on_host(
+            host,
+            cfg,
+            f"echo {b64} | (base64 -d 2>/dev/null || base64 -D) | sh",
+            timeout=timeout,
+            max_output_bytes=0,
+            shell="auto",
+            non_interactive=False,
+        )
+
+    if not res["ok"]:
+        return {
+            "ok": False,
+            "host": host.alias,
+            "path": path,
+            "exit_code": res["exit_code"],
+            "error": res["stderr"].strip() or f"Failed to read {path}",
+        }
+
+    raw_out = res["stdout"]
+    size_bytes = 0
+    total_lines = 0
+    body = raw_out
+    if raw_out.startswith("VMSSH_META:"):
+        first, _, rest = raw_out.partition("\n")
+        parts = first.split(":")
+        if len(parts) >= 3:
+            try:
+                size_bytes = int(parts[1])
+                total_lines = int(parts[2])
+            except ValueError:
+                pass
+        body = rest
+
+    content, truncated = _truncate_text(body, max_bytes)
+    actual_lines = len(body.splitlines()) if body else 0
+    return {
+        "ok": True,
+        "host": host.alias,
+        "path": path,
+        "start_line": start_n,
+        "end_line": end_n if end_n else (start_n + actual_lines - 1 if actual_lines else start_n),
+        "total_lines": total_lines,
+        "size_bytes": size_bytes,
+        "truncated": truncated,
+        "content": content,
+    }
+
+
+def agent_write_file(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    path: str,
+    content: str,
+    append: bool = False,
+    mode: Optional[str] = None,
+    sudo: bool = False,
+    backup: bool = False,
+    create_dirs: bool = True,
+    timeout: float = 30.0,
+) -> Dict[str, Any]:
+    """Write or append UTF-8 text to a remote file safely with zero shell-escaping bugs."""
+    if not path or not path.strip():
+        return {"ok": False, "host": host.alias, "error": "File path is required."}
+
+    if mode and not re.fullmatch(r"[0-7]{3,4}", str(mode).strip()):
+        return {"ok": False, "host": host.alias, "path": path, "error": f"Invalid octal file mode '{mode}'."}
+
+    is_win = _is_host_windows(host)
+    byte_count = len(content.encode("utf-8"))
+
+    if is_win:
+        ps = (
+            f"$p = {_ps_quote(path)};"
+            "$dir = Split-Path -Parent $p;"
+            + ("if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null };" if create_dirs else "")
+            + ("if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination ($p + '.bak') -Force };" if backup else "")
+            + "$sr = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8);"
+            "$data = $sr.ReadToEnd();"
+            "$utf8 = [System.Text.UTF8Encoding]::new($false);"
+            + (
+                "[System.IO.File]::AppendAllText($p, $data, $utf8);"
+                if append
+                else "[System.IO.File]::WriteAllText($p, $data, $utf8);"
             )
-            rc = cmd_bootstrap(bs_ns, cfg)
-            if rc != 0:
-                log_warn("Falling back to copy-paste one-liner:")
-                _print_cyberpatriot_oneliner(pubkey, is_windows=vm.is_windows)
-                input("Paste it into the VM console, then press Enter to continue ...")
-        elif b_choice == "2":
-            _print_cyberpatriot_oneliner(pubkey, is_windows=vm.is_windows)
-            raw_after = input("After pasting in the VM, press Enter (or paste `user@ip` if printed): ").strip()
-            if "@" in raw_after:
-                u_part, ip_part = raw_after.split("@", 1)
-                if u_part:
-                    vm.user = u_part
-                if is_usable_ip(ip_part):
-                    vm.ip = ip_part
+            + "Write-Output 'VMSSH_WRITE_OK';"
+        )
+        res = agent_exec_on_host(
+            host,
+            cfg,
+            ps,
+            stdin_data=content,
+            timeout=timeout,
+            shell="powershell",
+            non_interactive=False,
+        )
+    else:
+        path_b64 = base64.b64encode(path.encode("utf-8")).decode("ascii")
+        mode_arg = str(mode).strip() if mode else ""
+        # Static script with NO user strings embedded; content arrives cleanly via stdin.
+        sh_script = (
+            'P=$(printf "%s" "$1" | (base64 -d 2>/dev/null || base64 -D)); '
+            'APP="$2"; MKD="$3"; BAK="$4"; SU="$5"; MOD="$6"; '
+            'D=$(dirname "$P"); '
+            'if [ "$MKD" = "1" ]; then '
+            '  if [ "$SU" = "1" ]; then sudo -n mkdir -p "$D"; else mkdir -p "$D"; fi; '
+            'fi; '
+            'if [ "$BAK" = "1" ]; then '
+            '  if [ "$SU" = "1" ]; then sudo -n test -f "$P" && sudo -n cp -p "$P" "$P.bak"; '
+            '  else [ -f "$P" ] && cp -p "$P" "$P.bak"; fi; '
+            'fi; '
+            'if [ "$SU" = "1" ]; then '
+            '  if [ "$APP" = "1" ]; then sudo -n tee -a "$P" >/dev/null; else sudo -n tee "$P" >/dev/null; fi; '
+            'else '
+            '  if [ "$APP" = "1" ]; then cat >> "$P"; else cat > "$P"; fi; '
+            'fi; '
+            'if [ -n "$MOD" ]; then '
+            '  if [ "$SU" = "1" ]; then sudo -n chmod "$MOD" "$P"; else chmod "$MOD" "$P"; fi; '
+            'fi; '
+            'echo VMSSH_WRITE_OK'
+        )
+        remote_cmd = (
+            f"sh -c {shlex.quote(sh_script)} _ "
+            f"{path_b64} {'1' if append else '0'} {'1' if create_dirs else '0'} "
+            f"{'1' if backup else '0'} {'1' if sudo else '0'} {shlex.quote(mode_arg)}"
+        )
+        res = agent_exec_on_host(
+            host,
+            cfg,
+            remote_cmd,
+            stdin_data=content,
+            timeout=timeout,
+            shell="auto",
+            non_interactive=False,
+        )
 
-        # Re-probe SSH
-        vm.ssh_open, vm.latency_ms, _, _ = probe_ssh_endpoint(vm.ip, vm.port, timeout=2.0, grab_banner=False)
-        if not vm.ssh_open and vm.ip:
-            r_port = getattr(args, "relay_port", 2222) or 2222
-            _print_windows_nat_relay(vm.ip, listen_port=r_port)
-            relayed = input(
-                f"If VMware is on another Windows PC, enter the printed `<windows-ip>:{r_port}` (or press Enter to continue): "
-            ).strip()
-            if relayed:
-                r_user, r_host, parsed_p = parse_target_spec(relayed)
-                if r_host:
-                    vm.ip = r_host
-                    vm.ip_source = "static"
-                    vm.port = parsed_p or r_port
-                    if r_user:
-                        vm.user = r_user
-                    vm.ssh_open, vm.latency_ms, _, _ = probe_ssh_endpoint(vm.ip, vm.port, timeout=2.5, grab_banner=False)
-                    if vm.ssh_open:
-                        log_ok(f"Reachable via relay: {vm.ip}:{vm.port} ({vm.latency_ms:.1f}ms)")
+    if not res["ok"]:
+        return {
+            "ok": False,
+            "host": host.alias,
+            "path": path,
+            "exit_code": res["exit_code"],
+            "error": res["stderr"].strip() or f"Failed to write {path}",
+        }
 
-    # Step 4: Ensure username is set & saved, sync SSH config, and connect!
-    if args.user:
-        vm.user = args.user
-    if not vm.user:
-        default_guest = "Administrator" if vm.is_windows else "cyberpatriot"
-        vm.user = input(f"SSH username for '{vm.alias}' [{default_guest}]: ").strip() or default_guest
+    return {
+        "ok": True,
+        "host": host.alias,
+        "path": path,
+        "bytes_written": byte_count,
+        "append": append,
+        "backup_path": f"{path}.bak" if backup else "",
+        "duration_ms": res["duration_ms"],
+    }
 
-    _save_vm_override(cfg, vm, user=vm.user, ip=vm.ip if vm.ip_source == "static" else None)
-    sync_ssh_config([vm], cfg, quiet=True)
-    log_ok(f"Ready! Saved '{vm.alias}' ({vm.user}@{vm.ip}) -> connect anytime with `vmssh {vm.alias}` or `ssh {vm.alias}`")
 
-    if args.no_connect:
+def agent_edit_file(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    path: str,
+    old_text: str,
+    new_text: str,
+    replace_all: bool = False,
+    sudo: bool = False,
+    backup: bool = True,
+    timeout: float = 30.0,
+) -> Dict[str, Any]:
+    """Perform an exact search-and-replace edit on a remote file and return a unified diff."""
+    if not old_text:
+        return {"ok": False, "host": host.alias, "path": path, "error": "old_text must be non-empty."}
+
+    read_res = agent_read_file(
+        host,
+        cfg,
+        path,
+        start_line=1,
+        end_line=None,
+        max_bytes=2_000_000,
+        sudo=sudo,
+        timeout=timeout,
+    )
+    if not read_res["ok"]:
+        return read_res
+    if read_res.get("truncated"):
+        return {
+            "ok": False,
+            "host": host.alias,
+            "path": path,
+            "error": "Remote file exceeds 2MB edit safety limit; use a script or vm_exec instead.",
+        }
+
+    original = read_res["content"]
+    count = original.count(old_text)
+    if count == 0:
+        return {
+            "ok": False,
+            "host": host.alias,
+            "path": path,
+            "error": "Target text (old_text) was not found in the remote file.",
+        }
+    if count > 1 and not replace_all:
+        return {
+            "ok": False,
+            "host": host.alias,
+            "path": path,
+            "matches": count,
+            "error": f"Target text matched {count} times. Include more surrounding context or set replace_all=true.",
+        }
+
+    updated = original.replace(old_text, new_text) if replace_all else original.replace(old_text, new_text, 1)
+    replaced = count if replace_all else 1
+
+    write_res = agent_write_file(
+        host,
+        cfg,
+        path,
+        updated,
+        append=False,
+        sudo=sudo,
+        backup=backup,
+        create_dirs=False,
+        timeout=timeout,
+    )
+    if not write_res["ok"]:
+        return write_res
+
+    diff_lines = list(
+        difflib.unified_diff(
+            original.splitlines(keepends=True),
+            updated.splitlines(keepends=True),
+            fromfile=f"a/{path}",
+            tofile=f"b/{path}",
+            n=2,
+        )
+    )
+    diff_text, _ = _truncate_text("".join(diff_lines), 20_000)
+    return {
+        "ok": True,
+        "host": host.alias,
+        "path": path,
+        "replacements": replaced,
+        "backup_path": write_res.get("backup_path", ""),
+        "diff": diff_text,
+    }
+
+
+def agent_list_dir(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    path: str = ".",
+    max_depth: int = 2,
+    max_entries: int = 200,
+    timeout: float = 20.0,
+) -> Dict[str, Any]:
+    """List files and subdirectories inside a VM path."""
+    target = path or "."
+    depth = max(1, min(6, int(max_depth or 2)))
+    limit = max(1, min(1000, int(max_entries or 200)))
+    is_win = _is_host_windows(host)
+
+    if is_win:
+        ps = (
+            f"$p = {_ps_quote(target)};"
+            "if (-not (Test-Path -LiteralPath $p)) { Write-Error \"Path not found: $p\"; exit 2 };"
+            f"Get-ChildItem -LiteralPath $p -Depth {depth - 1} -Force -ErrorAction SilentlyContinue | Select-Object -First {limit} | ForEach-Object {{"
+            "  $t = if ($_.PSIsContainer) {'dir'} else {'file'};"
+            "  $sz = if ($_.PSIsContainer) {0} else {$_.Length};"
+            "  Write-Output ($t + \"`t\" + $sz + \"`t\" + $_.FullName);"
+            "}"
+        )
+        res = agent_exec_on_host(host, cfg, ps, timeout=timeout, shell="powershell", non_interactive=False)
+    else:
+        path_b64 = base64.b64encode(target.encode("utf-8")).decode("ascii")
+        script = (
+            f"P=$(printf '%s' {path_b64} | (base64 -d 2>/dev/null || base64 -D))\n"
+            "if [ ! -e \"$P\" ]; then echo \"Path not found: $P\" >&2; exit 2; fi\n"
+            f"find \"$P\" -maxdepth {depth} -mindepth 1 2>/dev/null | head -n {limit} | while IFS= read -r f; do\n"
+            "  if [ -d \"$f\" ]; then t=dir; sz=0\n"
+            "  elif [ -L \"$f\" ]; then t=link; sz=0\n"
+            "  else t=file; sz=$(wc -c < \"$f\" 2>/dev/null | tr -d ' '); fi\n"
+            "  printf '%s\\t%s\\t%s\\n' \"$t\" \"${sz:-0}\" \"$f\"\n"
+            "done\n"
+        )
+        b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+        res = agent_exec_on_host(
+            host,
+            cfg,
+            f"echo {b64} | (base64 -d 2>/dev/null || base64 -D) | sh",
+            timeout=timeout,
+            shell="auto",
+            non_interactive=False,
+        )
+
+    if not res["ok"]:
+        return {
+            "ok": False,
+            "host": host.alias,
+            "path": target,
+            "error": res["stderr"].strip() or f"Failed to list {target}",
+        }
+
+    entries: List[Dict[str, Any]] = []
+    for ln in res["stdout"].splitlines():
+        parts = ln.split("\t", 2)
+        if len(parts) == 3:
+            try:
+                sz_i = int(parts[1])
+            except ValueError:
+                sz_i = 0
+            entries.append({"type": parts[0], "size": sz_i, "path": parts[2]})
+
+    return {
+        "ok": True,
+        "host": host.alias,
+        "path": target,
+        "count": len(entries),
+        "truncated": len(entries) >= limit,
+        "entries": entries,
+    }
+
+
+def agent_grep(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    pattern: str,
+    path: str = ".",
+    glob: Optional[str] = None,
+    case_sensitive: bool = True,
+    max_results: int = 100,
+    timeout: float = 30.0,
+) -> Dict[str, Any]:
+    """Search text or regex across files inside a VM."""
+    if not pattern:
+        return {"ok": False, "host": host.alias, "error": "Search pattern is required."}
+    target = path or "."
+    limit = max(1, min(500, int(max_results or 100)))
+    is_win = _is_host_windows(host)
+
+    if is_win:
+        cs_flag = "-CaseSensitive" if case_sensitive else ""
+        inc = f"-Filter {_ps_quote(glob)}" if glob else ""
+        ps = (
+            f"$p = {_ps_quote(target)};"
+            f"$pat = {_ps_quote(pattern)};"
+            f"Get-ChildItem -Path $p -Recurse -File {inc} -ErrorAction SilentlyContinue | "
+            f"Select-String -Pattern $pat {cs_flag} -ErrorAction SilentlyContinue | "
+            f"Select-Object -First {limit} | ForEach-Object {{ Write-Output ($_.Path + ':' + $_.LineNumber + ':' + $_.Line) }}"
+        )
+        res = agent_exec_on_host(host, cfg, ps, timeout=timeout, shell="powershell", non_interactive=False)
+    else:
+        pat_b64 = base64.b64encode(pattern.encode("utf-8")).decode("ascii")
+        path_b64 = base64.b64encode(target.encode("utf-8")).decode("ascii")
+        glob_b64 = base64.b64encode((glob or "").encode("utf-8")).decode("ascii")
+        ic = "" if case_sensitive else "-i"
+        script = (
+            f"PAT=$(printf '%s' {pat_b64} | (base64 -d 2>/dev/null || base64 -D))\n"
+            f"P=$(printf '%s' {path_b64} | (base64 -d 2>/dev/null || base64 -D))\n"
+            f"G=$(printf '%s' {glob_b64} | (base64 -d 2>/dev/null || base64 -D))\n"
+            "if command -v rg >/dev/null 2>&1; then\n"
+            f"  if [ -n \"$G\" ]; then rg -n --no-heading {ic} -g \"$G\" -- \"$PAT\" \"$P\" 2>/dev/null | head -n {limit}\n"
+            f"  else rg -n --no-heading {ic} -- \"$PAT\" \"$P\" 2>/dev/null | head -n {limit}; fi\n"
+            "else\n"
+            f"  if [ -n \"$G\" ]; then grep -rnE {ic} --include=\"$G\" -- \"$PAT\" \"$P\" 2>/dev/null | head -n {limit}\n"
+            f"  else grep -rnE {ic} -- \"$PAT\" \"$P\" 2>/dev/null | head -n {limit}; fi\n"
+            "fi\n"
+            "exit 0\n"
+        )
+        b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+        res = agent_exec_on_host(
+            host,
+            cfg,
+            f"echo {b64} | (base64 -d 2>/dev/null || base64 -D) | sh",
+            timeout=timeout,
+            shell="auto",
+            non_interactive=False,
+        )
+
+    if not res["ok"] and res["exit_code"] not in (0, 1):
+        return {
+            "ok": False,
+            "host": host.alias,
+            "path": target,
+            "error": res["stderr"].strip() or f"Search failed (exit {res['exit_code']})",
+        }
+
+    matches = [ln for ln in res["stdout"].splitlines() if ln.strip()]
+    return {
+        "ok": True,
+        "host": host.alias,
+        "path": target,
+        "pattern": pattern,
+        "count": len(matches),
+        "truncated": len(matches) >= limit,
+        "matches": matches,
+    }
+
+
+def _sanitize_job_id(job_id: Optional[str]) -> str:
+    if job_id:
+        clean = re.sub(r"[^a-zA-Z0-9_-]+", "-", job_id.strip()).strip("-")
+        if clean:
+            return clean[:48]
+    return f"job-{uuid.uuid4().hex[:8]}"
+
+
+def agent_bg_start(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    command: str,
+    cwd: Optional[str] = None,
+    job_id: Optional[str] = None,
+    timeout: float = 20.0,
+) -> Dict[str, Any]:
+    """Start a detached background job inside a VM (returns job_id and remote PID)."""
+    if not command or not command.strip():
+        return {"ok": False, "host": host.alias, "error": "Command is required."}
+    jid = _sanitize_job_id(job_id)
+    is_win = _is_host_windows(host)
+
+    if is_win:
+        inner = (f"Set-Location -LiteralPath {_ps_quote(cwd)}; " if cwd else "") + command
+        wrap_script = (
+            f"$base = Join-Path (Join-Path $env:TEMP 'vmssh-jobs') {_ps_quote(jid)};"
+            "try { " + inner + " } catch { Write-Error $_; exit 1 } "
+            "finally { Set-Content -LiteralPath ($base + '.exit') -Value $LASTEXITCODE }"
+        )
+        wrap_enc = _ps_encode(wrap_script)
+        ps = (
+            "$jdir = Join-Path $env:TEMP 'vmssh-jobs';"
+            "New-Item -ItemType Directory -Force -Path $jdir | Out-Null;"
+            f"$base = Join-Path $jdir {_ps_quote(jid)};"
+            f"$enc = {_ps_quote(wrap_enc)};"
+            "$p = Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',$enc) -RedirectStandardOutput ($base + '.log') -RedirectStandardError ($base + '.err') -PassThru -WindowStyle Hidden;"
+            "Set-Content -LiteralPath ($base + '.pid') -Value $p.Id;"
+            "Write-Output ('PID=' + $p.Id);"
+        )
+        res = agent_exec_on_host(host, cfg, ps, timeout=timeout, shell="powershell", non_interactive=False)
+    else:
+        cmd_b64 = base64.b64encode(command.encode("utf-8")).decode("ascii")
+        cwd_b64 = base64.b64encode((cwd or "").encode("utf-8")).decode("ascii")
+        script = (
+            "JDIR=/tmp/vmssh-jobs\n"
+            "mkdir -p \"$JDIR\"\n"
+            f"JID={jid}\n"
+            "CMD_FILE=\"$JDIR/$JID.sh\"\n"
+            "LOG_FILE=\"$JDIR/$JID.log\"\n"
+            "PID_FILE=\"$JDIR/$JID.pid\"\n"
+            "EXIT_FILE=\"$JDIR/$JID.exit\"\n"
+            "rm -f \"$EXIT_FILE\"\n"
+            f"CWD=$(printf '%s' {cwd_b64} | (base64 -d 2>/dev/null || base64 -D))\n"
+            "{\n"
+            "  echo '#!/bin/sh'\n"
+            "  echo 'export DEBIAN_FRONTEND=noninteractive GIT_TERMINAL_PROMPT=0 PAGER=cat GIT_PAGER=cat'\n"
+            "  if [ -n \"$CWD\" ]; then printf 'cd %s || exit $?\\n' \"$(printf '%s' \"$CWD\" | sed \"s/'/'\\\\\\\\''/g; s/^/'/; s/$/'/\")\"; fi\n"
+            f"  printf '%s' {cmd_b64} | (base64 -d 2>/dev/null || base64 -D)\n"
+            "  echo ''\n"
+            "} > \"$CMD_FILE\"\n"
+            "chmod +x \"$CMD_FILE\"\n"
+            "nohup sh -c '\"$1\"; rc=$?; echo $rc > \"$2\"' _ \"$CMD_FILE\" \"$EXIT_FILE\" </dev/null >\"$LOG_FILE\" 2>&1 &\n"
+            "PID=$!\n"
+            "echo \"$PID\" > \"$PID_FILE\"\n"
+            "echo \"PID=$PID\"\n"
+            "echo \"LOG=$LOG_FILE\"\n"
+        )
+        b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+        res = agent_exec_on_host(
+            host,
+            cfg,
+            f"echo {b64} | (base64 -d 2>/dev/null || base64 -D) | sh",
+            timeout=timeout,
+            shell="auto",
+            non_interactive=False,
+        )
+
+    if not res["ok"]:
+        return {
+            "ok": False,
+            "host": host.alias,
+            "job_id": jid,
+            "error": res["stderr"].strip() or "Failed to start background job.",
+        }
+
+    kv = _parse_kv_lines(res["stdout"])
+    return {
+        "ok": True,
+        "host": host.alias,
+        "job_id": jid,
+        "pid": int(kv["PID"]) if kv.get("PID", "").isdigit() else None,
+        "log_file": kv.get("LOG", f"/tmp/vmssh-jobs/{jid}.log"),
+    }
+
+
+def agent_bg_status(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    job_id: str,
+    tail_lines: int = 30,
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    """Check running status, exit code, and recent log lines of a remote background job."""
+    jid = _sanitize_job_id(job_id)
+    lines_n = max(1, min(500, int(tail_lines or 30)))
+    is_win = _is_host_windows(host)
+
+    if is_win:
+        ps = (
+            f"$base = Join-Path (Join-Path $env:TEMP 'vmssh-jobs') {_ps_quote(jid)};"
+            "if (-not (Test-Path -LiteralPath ($base + '.pid'))) { Write-Error 'Job not found'; exit 2 };"
+            "$pidv = (Get-Content -LiteralPath ($base + '.pid') -Raw).Trim();"
+            "$alive = [bool](Get-Process -Id ([int]$pidv) -ErrorAction SilentlyContinue);"
+            "$ec = if (Test-Path -LiteralPath ($base + '.exit')) { (Get-Content -LiteralPath ($base + '.exit') -Raw).Trim() } else { '' };"
+            "Write-Output ('PID=' + $pidv);"
+            "Write-Output ('RUNNING=' + ($(if ($alive) {'1'} else {'0'})));"
+            "Write-Output ('EXIT=' + $ec);"
+            "Write-Output '---LOG---';"
+            f"if (Test-Path -LiteralPath ($base + '.log')) {{ Get-Content -LiteralPath ($base + '.log') -Tail {lines_n} }};"
+            f"if (Test-Path -LiteralPath ($base + '.err')) {{ Get-Content -LiteralPath ($base + '.err') -Tail {lines_n} }};"
+        )
+        res = agent_exec_on_host(host, cfg, ps, timeout=timeout, shell="powershell", non_interactive=False)
+    else:
+        script = (
+            f"BASE=/tmp/vmssh-jobs/{jid}\n"
+            "if [ ! -f \"$BASE.pid\" ]; then echo 'Job not found' >&2; exit 2; fi\n"
+            "PID=$(cat \"$BASE.pid\" 2>/dev/null)\n"
+            "if [ -n \"$PID\" ] && kill -0 \"$PID\" 2>/dev/null; then RUNNING=1; else RUNNING=0; fi\n"
+            "EC=''; [ -f \"$BASE.exit\" ] && EC=$(cat \"$BASE.exit\" 2>/dev/null)\n"
+            "echo \"PID=$PID\"\n"
+            "echo \"RUNNING=$RUNNING\"\n"
+            "echo \"EXIT=$EC\"\n"
+            "echo '---LOG---'\n"
+            f"[ -f \"$BASE.log\" ] && tail -n {lines_n} \"$BASE.log\" || true\n"
+        )
+        b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+        res = agent_exec_on_host(
+            host,
+            cfg,
+            f"echo {b64} | (base64 -d 2>/dev/null || base64 -D) | sh",
+            timeout=timeout,
+            shell="auto",
+            non_interactive=False,
+        )
+
+    if not res["ok"]:
+        return {"ok": False, "host": host.alias, "job_id": jid, "error": res["stderr"].strip() or "Job not found."}
+
+    head, _, log_tail = res["stdout"].partition("---LOG---\n")
+    kv = _parse_kv_lines(head)
+    running = kv.get("RUNNING") == "1"
+    ec_raw = kv.get("EXIT", "").strip()
+    exit_code: Optional[int] = int(ec_raw) if re.fullmatch(r"-?\d+", ec_raw) else None
+    return {
+        "ok": True,
+        "host": host.alias,
+        "job_id": jid,
+        "pid": int(kv["PID"]) if kv.get("PID", "").isdigit() else None,
+        "running": running,
+        "exit_code": exit_code,
+        "log_tail": log_tail,
+    }
+
+
+def agent_bg_logs(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    job_id: str,
+    lines: int = 100,
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    res = agent_bg_status(host, cfg, job_id, tail_lines=lines, timeout=timeout)
+    if not res["ok"]:
+        return res
+    return {
+        "ok": True,
+        "host": host.alias,
+        "job_id": res["job_id"],
+        "running": res["running"],
+        "exit_code": res["exit_code"],
+        "logs": res["log_tail"],
+    }
+
+
+def agent_bg_stop(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    job_id: str,
+    timeout: float = 15.0,
+) -> Dict[str, Any]:
+    """Stop a running remote background job."""
+    jid = _sanitize_job_id(job_id)
+    is_win = _is_host_windows(host)
+    if is_win:
+        ps = (
+            f"$base = Join-Path (Join-Path $env:TEMP 'vmssh-jobs') {_ps_quote(jid)};"
+            "if (-not (Test-Path -LiteralPath ($base + '.pid'))) { Write-Error 'Job not found'; exit 2 };"
+            "$pidv = [int]((Get-Content -LiteralPath ($base + '.pid') -Raw).Trim());"
+            "Stop-Process -Id $pidv -Force -ErrorAction SilentlyContinue;"
+            "Write-Output 'STOPPED=1';"
+        )
+        res = agent_exec_on_host(host, cfg, ps, timeout=timeout, shell="powershell", non_interactive=False)
+    else:
+        script = (
+            f"BASE=/tmp/vmssh-jobs/{jid}\n"
+            "if [ ! -f \"$BASE.pid\" ]; then echo 'Job not found' >&2; exit 2; fi\n"
+            "PID=$(cat \"$BASE.pid\" 2>/dev/null)\n"
+            "if [ -n \"$PID\" ]; then\n"
+            "  pkill -P \"$PID\" 2>/dev/null || true\n"
+            "  kill \"$PID\" 2>/dev/null || true\n"
+            "  sleep 0.3\n"
+            "  kill -9 \"$PID\" 2>/dev/null || true\n"
+            "fi\n"
+            "echo 'STOPPED=1'\n"
+        )
+        b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+        res = agent_exec_on_host(
+            host,
+            cfg,
+            f"echo {b64} | (base64 -d 2>/dev/null || base64 -D) | sh",
+            timeout=timeout,
+            shell="auto",
+            non_interactive=False,
+        )
+    if not res["ok"]:
+        return {"ok": False, "host": host.alias, "job_id": jid, "error": res["stderr"].strip() or "Failed to stop job."}
+    return {"ok": True, "host": host.alias, "job_id": jid, "stopped": True}
+
+
+def agent_push_path(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    local_path: str,
+    remote_path: str = "",
+    timeout: float = 120.0,
+) -> Dict[str, Any]:
+    src = Path(local_path).expanduser()
+    if not src.exists():
+        return {"ok": False, "host": host.alias, "error": f"Local path not found: {src}"}
+    if not host.hostname:
+        return {"ok": False, "host": host.alias, "error": "Host has no resolved IP/hostname."}
+    cmd, host_prefix = _scp_base(host, cfg, recursive=src.is_dir())
+    cmd[1:1] = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+    dest = remote_path or ("." if _is_host_windows(host) else "~")
+    cmd.extend([str(src), f"{host_prefix}:{dest}"])
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
+        return {
+            "ok": res.returncode == 0,
+            "host": host.alias,
+            "local_path": str(src),
+            "remote_path": dest,
+            "exit_code": res.returncode,
+            "stderr": res.stderr.strip(),
+        }
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "host": host.alias, "error": f"Upload timed out after {timeout}s"}
+
+
+def agent_pull_path(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    remote_path: str,
+    local_path: str = ".",
+    recursive: bool = False,
+    timeout: float = 120.0,
+) -> Dict[str, Any]:
+    if not remote_path:
+        return {"ok": False, "host": host.alias, "error": "remote_path is required."}
+    if not host.hostname:
+        return {"ok": False, "host": host.alias, "error": "Host has no resolved IP/hostname."}
+    dest = Path(local_path).expanduser()
+    cmd, host_prefix = _scp_base(host, cfg, recursive=recursive)
+    cmd[1:1] = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+    cmd.extend([f"{host_prefix}:{remote_path}", str(dest)])
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
+        return {
+            "ok": res.returncode == 0,
+            "host": host.alias,
+            "remote_path": remote_path,
+            "local_path": str(dest),
+            "exit_code": res.returncode,
+            "stderr": res.stderr.strip(),
+        }
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "host": host.alias, "error": f"Download timed out after {timeout}s"}
+
+
+def agent_tunnel_list() -> Dict[str, Any]:
+    tunnels = load_tunnels()
+    items: List[Dict[str, Any]] = []
+    for name, info in sorted(tunnels.items()):
+        pid = int(info.get("pid") or 0)
+        alive = is_pid_alive(pid)
+        items.append({
+            "name": name,
+            "kind": info.get("kind", "local"),
+            "host": info.get("host", ""),
+            "display": info.get("display", ""),
+            "bind": info.get("bind", "127.0.0.1"),
+            "local_port": info.get("local_port"),
+            "remote_port": info.get("remote_port"),
+            "pid": pid,
+            "active": alive,
+            "reconnect": bool(info.get("reconnect", False)),
+        })
+    return {"ok": True, "tunnels": items}
+
+
+def agent_tunnel_start(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    kind: str = "local",
+    spec_str: str = "",
+    name: Optional[str] = None,
+    bind: str = "127.0.0.1",
+) -> Dict[str, Any]:
+    if kind not in ("local", "remote", "socks"):
+        return {"ok": False, "error": f"Invalid tunnel kind '{kind}' (expected local, remote, or socks)."}
+    buf_out = io.StringIO()
+    buf_err = io.StringIO()
+    ns = argparse.Namespace(
+        tunnel_action=kind,
+        host=host.alias,
+        spec=spec_str,
+        name=name,
+        bg=True,
+        no_reconnect=False,
+        bind=bind,
+        user=None,
+        lines=40,
+    )
+    with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+        rc = cmd_tunnel(ns, cfg)
+    if rc != 0:
+        return {
+            "ok": False,
+            "host": host.alias,
+            "error": (buf_err.getvalue() or buf_out.getvalue()).strip() or "Failed to start tunnel.",
+        }
+    tunnels = load_tunnels()
+    matched = [v for v in tunnels.values() if v.get("host") == host.alias and (not name or v.get("name") == sanitize_alias(name))]
+    return {
+        "ok": True,
+        "host": host.alias,
+        "tunnel": matched[-1] if matched else {},
+        "message": buf_out.getvalue().strip(),
+    }
+
+
+def agent_tunnel_stop(name: str) -> Dict[str, Any]:
+    if not name:
+        return {"ok": False, "error": "Tunnel name (or 'all') is required."}
+    buf_out = io.StringIO()
+    buf_err = io.StringIO()
+    ns = argparse.Namespace(tunnel_action="stop", name=name, host=None)
+    with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+        rc = cmd_tunnel(ns, {})
+    return {
+        "ok": rc == 0,
+        "name": name,
+        "message": (buf_out.getvalue() or buf_err.getvalue()).strip(),
+    }
+
+
+def agent_power_action(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    action: str,
+    snapshot_name: Optional[str] = None,
+    nogui: bool = True,
+    hard: bool = False,
+) -> Dict[str, Any]:
+    allowed_actions = {"start", "stop", "suspend", "reset", "snapshot", "revert", "snapshots"}
+    if action not in allowed_actions:
+        return {"ok": False, "host": host.alias, "error": f"Invalid power action '{action}'."}
+    vmrun_path = find_vmrun(cfg)
+    if not vmrun_path:
+        return {"ok": False, "host": host.alias, "error": "VMware vmrun not found on host."}
+    if not host.vmx_path:
+        return {"ok": False, "host": host.alias, "error": f"Host '{host.alias}' does not have an associated VMware .vmx file."}
+    provider = detect_provider(vmrun_path, cfg)
+
+    snap_used = snapshot_name
+    if action == "start":
+        vargs = ["start", host.vmx_path, "nogui" if nogui else "gui"]
+    elif action == "stop":
+        vargs = ["stop", host.vmx_path, "hard" if hard else "soft"]
+    elif action == "suspend":
+        vargs = ["suspend", host.vmx_path]
+    elif action == "reset":
+        vargs = ["reset", host.vmx_path, "hard" if hard else "soft"]
+    elif action == "snapshot":
+        snap_used = snapshot_name or f"vmssh-agent-{time.strftime('%Y%m%d-%H%M%S')}"
+        vargs = ["snapshot", host.vmx_path, snap_used]
+    elif action == "revert":
+        if not snapshot_name:
+            return {"ok": False, "host": host.alias, "error": "snapshot_name is required for action='revert'."}
+        vargs = ["revertToSnapshot", host.vmx_path, snapshot_name]
+    else:
+        vargs = ["listSnapshots", host.vmx_path]
+
+    res = run_vmrun(vmrun_path, provider, vargs, timeout=60.0)
+    if res.returncode != 0:
+        return {
+            "ok": False,
+            "host": host.alias,
+            "action": action,
+            "error": res.stderr.strip() or res.stdout.strip() or f"vmrun exited {res.returncode}",
+        }
+    if action in ("start", "revert"):
+        time.sleep(1.0)
+        refreshed = discover_dynamic_hosts(cfg, include_stopped=False, probe_ssh=False)
+        sync_ssh_config(refreshed, cfg, quiet=True)
+    return {
+        "ok": True,
+        "host": host.alias,
+        "action": action,
+        "snapshot_name": snap_used or "",
+        "output": res.stdout.strip(),
+    }
+
+
+def agent_fix_host(
+    host: HostEntry,
+    cfg: Dict[str, Any],
+    apply_fix: bool = False,
+) -> Dict[str, Any]:
+    buf_out = io.StringIO()
+    buf_err = io.StringIO()
+    with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+        rc = diagnose_host(host.alias, cfg, apply_fix=apply_fix, json_out=True, verbose=False)
+    raw = buf_out.getvalue().strip()
+    try:
+        report = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        report = {"raw": raw}
+    return {
+        "ok": rc == 0,
+        "host": host.alias,
+        "report": report,
+    }
+
+
+# --- CLI Commands for Working in VMs (`inspect`, `read`, `write`, `edit`, `bg`) ---
+
+
+def _parse_host_path_spec(spec: str) -> Tuple[str, str]:
+    if ":" not in spec:
+        return "", ""
+    h, p = spec.split(":", 1)
+    return h.strip(), p
+
+
+def cmd_inspect(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    host, err = resolve_agent_host(args.target, cfg, include_stopped=False, include_tailscale=True)
+    if not host:
+        if args.json:
+            print(json.dumps({"ok": False, "error": err}, indent=2))
+        else:
+            log_fail(err)
+        return 1
+    info = agent_inspect_host(host, cfg, timeout=args.timeout)
+    if args.json:
+        print(json.dumps(info, indent=2))
+        return 0 if info["ok"] else 1
+    if not info["ok"]:
+        log_fail(f"Inspect '{host.alias}' failed: {info.get('error')}")
+        if info.get("hint"):
+            log_info(info["hint"])
+        return 1
+
+    print(c_bold(f"VM Inspect: {info['host']}") + f" ({info['hostname']}:{info['port']}) [{format_source_badge(info['source'])}]")
+    print(f"  OS / Distro : {info['os']} — {info['distro'] or '-'} ({info['arch'] or '-'}, kernel {info['kernel'] or '-'})")
+    print(f"  User / Sudo : {info['user']} (sudo: {info['sudo'] or 'unknown'})")
+    print(f"  Home / CWD  : {info['home'] or '-'} | {info['cwd'] or '-'}")
+    print(f"  Resources   : {info['cpus'] or '?'} CPU | Mem: {info['memory'] or '-'} | Disk: {info['disk'] or '-'}")
+    if info.get("ips"):
+        print(f"  IPs         : {', '.join(info['ips'])}")
+    if info.get("tools"):
+        print(f"  Tools       : {', '.join(info['tools'])}")
+    if info.get("can_snapshot"):
+        print(f"  Snapshots   : Supported (`vmssh power {info['host']} snapshot <name>`)")
+    return 0
+
+
+def cmd_read(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    alias_q, rpath = _parse_host_path_spec(args.target)
+    if not alias_q or not rpath:
+        log_fail("Target must be <host>:<remote-path>, e.g. `vmssh read ub22:/etc/ssh/sshd_config`")
+        return 2
+    host, err = resolve_agent_host(alias_q, cfg, include_tailscale=True)
+    if not host:
+        if args.json:
+            print(json.dumps({"ok": False, "error": err}, indent=2))
+        else:
+            log_fail(err)
+        return 1
+    res = agent_read_file(
+        host,
+        cfg,
+        rpath,
+        start_line=args.start,
+        end_line=args.end,
+        max_bytes=args.max_bytes,
+        sudo=args.sudo,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 1
+    if not res["ok"]:
+        log_fail(res.get("error", "Read failed."))
+        return 1
+    sys.stdout.write(res["content"])
+    if res["content"] and not res["content"].endswith("\n"):
+        sys.stdout.write("\n")
+    return 0
+
+
+def cmd_write(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    alias_q, rpath = _parse_host_path_spec(args.target)
+    if not alias_q or not rpath:
+        log_fail("Target must be <host>:<remote-path>, e.g. `vmssh write ub22:/tmp/test.txt --content 'hi'`")
+        return 2
+    if args.from_file:
+        fp = Path(args.from_file).expanduser()
+        if not fp.is_file():
+            log_fail(f"Local file not found: {fp}")
+            return 2
+        content = fp.read_text(encoding="utf-8")
+    elif args.content is not None:
+        content = args.content
+    else:
+        content = sys.stdin.read()
+
+    host, err = resolve_agent_host(alias_q, cfg, include_tailscale=True)
+    if not host:
+        if args.json:
+            print(json.dumps({"ok": False, "error": err}, indent=2))
+        else:
+            log_fail(err)
+        return 1
+
+    res = agent_write_file(
+        host,
+        cfg,
+        rpath,
+        content,
+        append=args.append,
+        mode=args.mode,
+        sudo=args.sudo,
+        backup=args.backup,
+        create_dirs=not args.no_mkdir,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 1
+    if not res["ok"]:
+        log_fail(res.get("error", "Write failed."))
+        return 1
+    log_ok(f"Wrote {res['bytes_written']} bytes -> {host.alias}:{rpath}")
+    return 0
+
+
+def cmd_edit(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    alias_q, rpath = _parse_host_path_spec(args.target)
+    if not alias_q or not rpath:
+        log_fail("Target must be <host>:<remote-path>, e.g. `vmssh edit ub22:/etc/app.conf --find foo --replace bar`")
+        return 2
+    host, err = resolve_agent_host(alias_q, cfg, include_tailscale=True)
+    if not host:
+        if args.json:
+            print(json.dumps({"ok": False, "error": err}, indent=2))
+        else:
+            log_fail(err)
+        return 1
+    res = agent_edit_file(
+        host,
+        cfg,
+        rpath,
+        old_text=args.find,
+        new_text=args.replace,
+        replace_all=args.all,
+        sudo=args.sudo,
+        backup=not args.no_backup,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 1
+    if not res["ok"]:
+        log_fail(res.get("error", "Edit failed."))
+        return 1
+    log_ok(f"Edited {host.alias}:{rpath} ({res['replacements']} replacement(s))")
+    if res.get("diff"):
+        print(res["diff"].rstrip("\n"))
+    return 0
+
+
+def cmd_bg(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    host, err = resolve_agent_host(args.target, cfg, include_tailscale=True)
+    if not host:
+        if args.json:
+            print(json.dumps({"ok": False, "error": err}, indent=2))
+        else:
+            log_fail(err)
+        return 1
+
+    action = args.bg_action
+    if action == "start":
+        cmd_parts = list(args.command or [])
+        if cmd_parts and cmd_parts[0] == "--":
+            cmd_parts = cmd_parts[1:]
+        if not cmd_parts:
+            log_fail("Provide a command to run in background, e.g.: vmssh bg start ub22 -- python3 -m http.server")
+            return 2
+        remote_cmd = " ".join(cmd_parts) if len(cmd_parts) > 1 else cmd_parts[0]
+        res = agent_bg_start(host, cfg, remote_cmd, cwd=args.cwd, job_id=args.job_id)
+    elif action == "status":
+        if not args.job_id:
+            log_fail("Specify a --job / job_id: vmssh bg status <host> --job <id>")
+            return 2
+        res = agent_bg_status(host, cfg, args.job_id, tail_lines=args.lines)
+    elif action == "logs":
+        if not args.job_id:
+            log_fail("Specify a --job / job_id: vmssh bg logs <host> --job <id>")
+            return 2
+        res = agent_bg_logs(host, cfg, args.job_id, lines=args.lines)
+    elif action == "stop":
+        if not args.job_id:
+            log_fail("Specify a --job / job_id: vmssh bg stop <host> --job <id>")
+            return 2
+        res = agent_bg_stop(host, cfg, args.job_id)
+    else:
+        log_fail(f"Unknown bg action: {action}")
+        return 2
+
+    if args.json:
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if not res.get("ok"):
+        log_fail(res.get("error", "Background job action failed."))
+        return 1
+    if action == "start":
+        log_ok(f"Started job '{res['job_id']}' on {host.alias} (PID {res.get('pid')})")
+        log_info(f"Check status: `vmssh bg status {host.alias} --job {res['job_id']}`")
+    elif action == "status":
+        st = c_green("RUNNING") if res["running"] else c_yellow(f"EXITED ({res['exit_code']})")
+        print(f"Job {c_bold(res['job_id'])} on {host.alias} (PID {res.get('pid')}): {st}")
+        if res.get("log_tail"):
+            print(res["log_tail"].rstrip("\n"))
+    elif action == "logs":
+        if res.get("logs"):
+            print(res["logs"].rstrip("\n"))
+    elif action == "stop":
+        log_ok(f"Stopped job '{res['job_id']}' on {host.alias}.")
+    return 0
+
+
+# --- Portable Agent Skill & Prompt Generators ---
+
+
+def render_agent_skill_md() -> str:
+    return """---
+name: vmssh
+description: Connect to and work inside local or remote VMs (VMware, Docker, VirtualBox, Multipass, UTM, Tailscale, and SSH hosts) via vmssh MCP tools or CLI. Use whenever asked to inspect, configure, debug, harden, deploy, or run commands inside a VM or remote server.
+---
+
+# Working Inside VMs with `vmssh`
+
+Use `vmssh` to discover VMs, inspect their OS/tooling, execute non-interactive commands, read/edit files safely, manage background jobs, open port forwards, and create VMware safety snapshots.
+
+## Preferred Workflow
+
+1. **Discover & Orient First**
+   - Call `vm_list` (CLI: `vmssh ls --json`) to see available VMs and aliases. If a newly booted local VM is missing, call `vm_sync` (CLI: `vmssh sync`).
+   - Call `vm_inspect` (CLI: `vmssh inspect <host> --json`) **once** before doing work. This returns OS/distro, user, sudo access, hardware, CWD, and installed tools in a single round-trip.
+
+2. **Take a Safety Snapshot Before Risky Changes (VMware)**
+   - If `can_snapshot` is true and you are about to modify firewall rules, SSH config, packages, or system files, create a checkpoint first:
+     - MCP: `vm_power(host="<vm>", action="snapshot", snapshot_name="before-agent")`
+     - CLI: `vmssh power <vm> snapshot before-agent`
+
+3. **Prefer Structured File Tools Over Shell Quoting**
+   - Read files with `vm_read_file` (CLI: `vmssh read <host>:<path> --start 1 --end 200 --json`).
+   - Edit existing files with `vm_edit_file` (CLI: `vmssh edit <host>:<path> --find ... --replace ... --json`) — it verifies exact matches, creates a `.bak` backup, and returns a unified diff. Avoid brittle `sed` one-liners.
+   - Create or overwrite files with `vm_write_file` (CLI: `vmssh write <host>:<path> --from-file ...`) — streams UTF-8 safely with zero escaping bugs.
+   - Explore directories and code with `vm_list_dir` and `vm_grep`.
+
+4. **Run Non-Interactive Commands**
+   - Use `vm_exec` (CLI: `vmssh exec <host> --json --cwd <dir> -- <command>`).
+   - Never run interactive prompts, pagers (`less`, `vim`, `nano`, `top`), or commands waiting on stdin. Always pass `-y` / `--yes` for package managers and keep timeouts reasonable.
+   - For long-running servers, builds, or scans, use `vm_bg_start` / `vm_bg_status` / `vm_bg_logs` / `vm_bg_stop` (CLI: `vmssh bg start|status|logs|stop`) instead of blocking `vm_exec`.
+
+5. **Expose Services & Transfer Files**
+   - Forward VM ports to localhost with `vm_tunnel_start` (CLI: `vmssh tunnel <host> <local>:<remote> -d`).
+   - Copy binary files or whole directories with `vm_push` / `vm_pull` (CLI: `vmssh push` / `vmssh pull`).
+
+6. **Recover Automatically If SSH Breaks**
+   - If a connection fails (e.g., host key changed after snapshot revert, stale key, permission error), run `vm_fix(host="<vm>", apply_fix=true)` (CLI: `vmssh fix <vm> --fix`).
+   - Never break your own SSH access when hardening a VM: validate `sshd -t` before restarting `sshd`, and keep port 22 (or the active SSH port) allowed in firewall rules.
+"""
+
+
+def render_agent_prompt(
+    host: Optional[HostEntry] = None,
+    use_mcp: bool = True,
+    task: str = "",
+    allow_hosts: str = "",
+    readonly: bool = False,
+) -> str:
+    lines: List[str] = []
+    lines.append("# VM Agent Access Handoff (`vmssh`)")
+    lines.append("")
+    if host:
+        os_label = "Windows" if _is_host_windows(host) else "Linux/POSIX"
+        lines.append(f"- **Target VM Alias**: `{host.alias}`")
+        if host.hostname:
+            lines.append(f"- **Endpoint**: `{host.user + '@' if host.user else ''}{host.hostname}:{host.port}` (source: `{host.source}`)")
+        lines.append(f"- **OS Hint**: {os_label}" + (f" ({host.guest_os})" if host.guest_os else ""))
+        if host.tags:
+            lines.append(f"- **Tags**: {', '.join('@' + t for t in host.tags)}")
+        if host.vmx_path:
+            lines.append("- **VMware Snapshots**: Available (`snapshot` / `revert` supported)")
+    else:
+        lines.append("- **Target VMs**: Discover available hosts first via " + ("`vm_list`" if use_mcp else "`vmssh ls --json`"))
+    if allow_hosts:
+        lines.append(f"- **Allowed Host Scope**: `{allow_hosts}`")
+    if readonly:
+        lines.append("- **Mode**: Read-only (mutations disabled)")
+    lines.append("")
+
+    if use_mcp:
+        lines.append("## How to Work in This VM (MCP Tools)")
+        lines.append("- Start with `vm_inspect(host=...)` to learn OS, user, sudo access, and installed tools in one call.")
+        lines.append("- Run commands with `vm_exec(host=..., command=..., cwd=...)` (always non-interactive).")
+        lines.append("- Inspect & edit files with `vm_read_file`, `vm_edit_file`, `vm_write_file`, `vm_list_dir`, and `vm_grep`.")
+        lines.append("- Run long-lived servers/builds with `vm_bg_start` / `vm_bg_status` / `vm_bg_logs` / `vm_bg_stop`.")
+        lines.append("- Expose VM ports to localhost with `vm_tunnel_start`; transfer directories with `vm_push` / `vm_pull`.")
+        lines.append("- Take VMware checkpoints before risky system changes with `vm_power(..., action='snapshot')`.")
+        lines.append("- If SSH fails, diagnose/repair with `vm_fix(host=..., apply_fix=true)`.")
+    else:
+        t_alias = host.alias if host else "<host>"
+        lines.append("## How to Work in This VM (`vmssh` CLI)")
+        lines.append(f"- Inspect VM environment: `vmssh inspect {t_alias} --json`")
+        lines.append(f"- Run commands: `vmssh exec {t_alias} --json -- '<command>'` (supports `--cwd`, `--env KEY=VAL`, `--timeout N`)")
+        lines.append(f"- Read files: `vmssh read {t_alias}:/path/to/file --start 1 --end 200 --json`")
+        lines.append(f"- Edit files safely: `vmssh edit {t_alias}:/path/to/file --find 'OLD' --replace 'NEW' --json`")
+        lines.append(f"- Write files: `vmssh write {t_alias}:/path/to/file --from-file ./local.txt --json`")
+        lines.append(f"- Background jobs: `vmssh bg start {t_alias} -- '<cmd>'` | `vmssh bg status {t_alias} --job <id> --json`")
+        lines.append(f"- Transfer files: `vmssh push ./local {t_alias} /tmp` | `vmssh pull {t_alias}:/remote/file ./`")
+        lines.append(f"- Diagnose/fix SSH: `vmssh fix {t_alias} --fix`")
+
+    lines.append("")
+    lines.append("## Safety Rules")
+    lines.append("- Never run interactive editors (`vim`, `nano`, `less`) or commands that wait for TTY/password input.")
+    lines.append("- Before modifying `sshd_config` or firewall rules, verify syntax (`sshd -t`) and keep SSH access open.")
+    if task:
+        lines.append("")
+        lines.append("## Task")
+        lines.append(task.strip())
+    return "\n".join(lines) + "\n"
+
+
+# --- Built-in Zero-Dependency MCP Server (`vmssh mcp` / `vmssh agent mcp`) ---
+
+
+def _mcp_tool_definitions(readonly: bool = False) -> List[Dict[str, Any]]:
+    all_tools: List[Dict[str, Any]] = [
+        {
+            "name": "vm_list",
+            "description": "List available VMs and SSH hosts managed or discovered by vmssh (VMware, Docker, VirtualBox, Multipass, UTM, Tailscale, and ~/.ssh/config). Respects any configured host allowlist.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_stopped": {"type": "boolean", "description": "Include stopped local VMs (default false)."},
+                    "probe": {"type": "boolean", "description": "Probe live TCP SSH reachability & latency (default false)."},
+                    "tag": {"type": "string", "description": "Filter by tag name (with or without leading @)."},
+                    "source": {"type": "string", "description": "Filter by source: config, managed, vmware, docker, vbox, multipass, utm, tailscale."},
+                    "include_tailscale": {"type": "boolean", "description": "Also include Tailscale peers (default false)."},
+                },
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        },
+        {
+            "name": "vm_sync",
+            "description": "Re-discover running local VMs/containers (VMware, Docker, VirtualBox, Multipass, UTM, and optionally Tailscale) and sync ~/.ssh/config.d/vmssh.conf.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "include_tailscale": {"type": "boolean", "description": "Also discover Tailscale peers."},
+                    "wait": {"type": "boolean", "description": "Wait briefly for VMware Tools to report guest IPs."},
+                },
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+        },
+        {
+            "name": "vm_inspect",
+            "description": "Inspect a VM in a single fast round-trip: returns OS, distro, kernel, arch, user, sudo capability, home/cwd, CPU/memory/disk, IPs, installed tools, and snapshot support. Call this first when starting work in a VM.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "VM alias or host name from vm_list."},
+                    "timeout": {"type": "number", "description": "Timeout in seconds (default 15)."},
+                },
+                "required": ["host"],
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        },
+        {
+            "name": "vm_exec",
+            "description": "Run a non-interactive shell command inside a VM over multiplexed SSH. Returns structured stdout, stderr, exit_code, duration_ms, timed_out, and truncated flags. Supports both Linux (sh/bash) and Windows (powershell/cmd).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "VM alias or host name."},
+                    "command": {"type": "string", "description": "Command or script to execute inside the VM."},
+                    "cwd": {"type": "string", "description": "Working directory inside the VM."},
+                    "env": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "description": "Optional environment variables to export for the command.",
+                    },
+                    "stdin": {"type": "string", "description": "Optional stdin text to pipe to the command."},
+                    "timeout": {"type": "number", "description": "Command timeout in seconds (default 60)."},
+                    "shell": {
+                        "type": "string",
+                        "enum": ["auto", "sh", "bash", "powershell", "cmd"],
+                        "description": "Shell interpreter inside the VM (default auto).",
+                    },
+                    "max_output_bytes": {"type": "integer", "description": "Max stdout/stderr bytes to return (default 100000)."},
+                    "user": {"type": "string", "description": "Optional SSH username override."},
+                },
+                "required": ["host", "command"],
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+        },
+        {
+            "name": "vm_read_file",
+            "description": "Read a text file from a VM with optional 1-indexed start_line/end_line slicing and byte limit. Works on Linux and Windows.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "VM alias or host name."},
+                    "path": {"type": "string", "description": "Absolute or relative file path inside the VM."},
+                    "start_line": {"type": "integer", "description": "1-indexed first line to read (default 1)."},
+                    "end_line": {"type": "integer", "description": "1-indexed last line to read (inclusive)."},
+                    "max_bytes": {"type": "integer", "description": "Maximum bytes to return (default 100000)."},
+                    "sudo": {"type": "boolean", "description": "Use passwordless sudo on Linux to read privileged files (default false)."},
+                },
+                "required": ["host", "path"],
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        },
+        {
+            "name": "vm_write_file",
+            "description": "Write or append UTF-8 text to a file inside a VM safely with zero shell-escaping bugs. Auto-creates parent directories by default.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "VM alias or host name."},
+                    "path": {"type": "string", "description": "Destination file path inside the VM."},
+                    "content": {"type": "string", "description": "Text content to write."},
+                    "append": {"type": "boolean", "description": "Append instead of overwriting (default false)."},
+                    "mode": {"type": "string", "description": "Optional POSIX octal mode (e.g. '0644' or '0755')."},
+                    "sudo": {"type": "boolean", "description": "Use passwordless sudo on Linux (default false)."},
+                    "backup": {"type": "boolean", "description": "Create a .bak copy if the file already exists (default false)."},
+                    "create_dirs": {"type": "boolean", "description": "Create missing parent directories (default true)."},
+                },
+                "required": ["host", "path", "content"],
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+        },
+        {
+            "name": "vm_edit_file",
+            "description": "Perform an exact search-and-replace edit on a file inside a VM, creating a .bak backup by default and returning a unified diff. Refuses ambiguous multi-matches unless replace_all=true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "VM alias or host name."},
+                    "path": {"type": "string", "description": "File path inside the VM."},
+                    "old_text": {"type": "string", "description": "Exact existing text to replace."},
+                    "new_text": {"type": "string", "description": "Replacement text."},
+                    "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)."},
+                    "sudo": {"type": "boolean", "description": "Use passwordless sudo on Linux (default false)."},
+                    "backup": {"type": "boolean", "description": "Save a .bak backup before overwriting (default true)."},
+                },
+                "required": ["host", "path", "old_text", "new_text"],
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+        },
+        {
+            "name": "vm_list_dir",
+            "description": "List files and subdirectories inside a VM directory with file type and size.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "VM alias or host name."},
+                    "path": {"type": "string", "description": "Directory path inside the VM (default '.')."},
+                    "max_depth": {"type": "integer", "description": "Maximum traversal depth 1-6 (default 2)."},
+                    "max_entries": {"type": "integer", "description": "Maximum entries to return (default 200)."},
+                },
+                "required": ["host"],
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        },
+        {
+            "name": "vm_grep",
+            "description": "Search for a text or regex pattern across files inside a VM (uses rg if installed, else grep / PowerShell Select-String).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "VM alias or host name."},
+                    "pattern": {"type": "string", "description": "Text or regex pattern to search for."},
+                    "path": {"type": "string", "description": "Directory or file path inside the VM (default '.')."},
+                    "glob": {"type": "string", "description": "Optional filename glob filter (e.g. '*.conf' or '*.py')."},
+                    "case_sensitive": {"type": "boolean", "description": "Case-sensitive search (default true)."},
+                    "max_results": {"type": "integer", "description": "Maximum matching lines to return (default 100)."},
+                },
+                "required": ["host", "pattern"],
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        },
+        {
+            "name": "vm_push",
+            "description": "Upload a local file or directory to a VM via scp.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "VM alias or host name."},
+                    "local_path": {"type": "string", "description": "Path to local file or directory."},
+                    "remote_path": {"type": "string", "description": "Destination path on the VM (default '~')."},
+                },
+                "required": ["host", "local_path"],
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+        },
+        {
+            "name": "vm_pull",
+            "description": "Download a file or directory from a VM to the local machine via scp.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "VM alias or host name."},
+                    "remote_path": {"type": "string", "description": "Source path on the VM."},
+                    "local_path": {"type": "string", "description": "Local destination path (default '.')."},
+                    "recursive": {"type": "boolean", "description": "Copy directory recursively (default false)."},
+                },
+                "required": ["host", "remote_path"],
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+        },
+        {
+            "name": "vm_bg_start",
+            "description": "Start a detached background command/server/build inside a VM without blocking. Returns a job_id and remote PID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "VM alias or host name."},
+                    "command": {"type": "string", "description": "Command to launch in the background inside the VM."},
+                    "cwd": {"type": "string", "description": "Optional working directory inside the VM."},
+                    "job_id": {"type": "string", "description": "Optional friendly job ID (auto-generated if omitted)."},
+                },
+                "required": ["host", "command"],
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+        },
+        {
+            "name": "vm_bg_status",
+            "description": "Check whether a background job inside a VM is still running, its exit code, and recent log lines.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "VM alias or host name."},
+                    "job_id": {"type": "string", "description": "Job ID returned by vm_bg_start."},
+                    "tail_lines": {"type": "integer", "description": "Recent log lines to include (default 30)."},
+                },
+                "required": ["host", "job_id"],
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        },
+        {
+            "name": "vm_bg_logs",
+            "description": "Read tail logs from a background job inside a VM.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "VM alias or host name."},
+                    "job_id": {"type": "string", "description": "Job ID returned by vm_bg_start."},
+                    "lines": {"type": "integer", "description": "Number of tail lines to read (default 100)."},
+                },
+                "required": ["host", "job_id"],
+            },
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        },
+        {
+            "name": "vm_bg_stop",
+            "description": "Stop a running background job inside a VM.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "VM alias or host name."},
+                    "job_id": {"type": "string", "description": "Job ID returned by vm_bg_start."},
+                },
+                "required": ["host", "job_id"],
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True},
+        },
+        {
+            "name": "vm_tunnel_start",
+            "description": "Start a managed background SSH port forward (local, remote, or socks5) with auto-reconnect.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "VM alias or host name."},
+                    "kind": {"type": "string", "enum": ["local", "remote", "socks"], "description": "Tunnel direction (default 'local')."},
+                    "spec": {"type": "string", "description": "Port mapping, e.g. '15432:5432' or '3000' or '1080'."},
+                    "name": {"type": "string", "description": "Optional friendly tunnel name."},
+                    "bind": {"type": "string", "description": "Bind address (default '127.0.0.1')."},
+                },
+                "required": ["host", "spec"],
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False},
+        },
+        {
+            "name": "vm_tunnel_list",
+            "description": "List active and stopped managed SSH tunnels.",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
+        },
+        {
+            "name": "vm_tunnel_stop",
+            "description": "Stop a managed background SSH tunnel by name (or 'all').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Tunnel name from vm_tunnel_list, or 'all'."},
+                },
+                "required": ["name"],
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True},
+        },
+        {
+            "name": "vm_power",
+            "description": "Control VMware VM power state or manage safety snapshots (start, stop, suspend, reset, snapshot, revert, snapshots).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "VMware VM alias."},
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "stop", "suspend", "reset", "snapshot", "revert", "snapshots"],
+                        "description": "Power or snapshot action.",
+                    },
+                    "snapshot_name": {"type": "string", "description": "Snapshot name (for snapshot or revert)."},
+                    "nogui": {"type": "boolean", "description": "Start headless (default true)."},
+                    "hard": {"type": "boolean", "description": "Force hard stop/reset (default false)."},
+                },
+                "required": ["host", "action"],
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False},
+        },
+        {
+            "name": "vm_fix",
+            "description": "Diagnose SSH connectivity problems for a VM (DNS, TCP, ssh -vvv trace analysis) and optionally apply safe local fixes (permissions, stale known_hosts, IdentitiesOnly, legacy algorithms).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "VM alias or host name."},
+                    "apply_fix": {"type": "boolean", "description": "Automatically apply safe local fixes (default false; ignored in read-only mode)."},
+                },
+                "required": ["host"],
+            },
+            "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True},
+        },
+    ]
+    if readonly:
+        return [t for t in all_tools if t["name"] in AGENT_READONLY_TOOLS]
+    return all_tools
+
+
+class VmsshMCPServer:
+    """Zero-dependency Model Context Protocol (MCP) JSON-RPC 2.0 stdio server."""
+
+    SUPPORTED_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
+
+    def __init__(
+        self,
+        cfg: Optional[Dict[str, Any]] = None,
+        allow_hosts: str = "",
+        readonly: bool = False,
+        enable_audit: bool = True,
+        audit_log: Optional[Path] = None,
+    ) -> None:
+        self.cfg = cfg if cfg is not None else load_config()
+        env_hosts = os.environ.get("VMSSH_AGENT_HOSTS", "")
+        cfg_hosts = str((self.cfg.get("agent") or {}).get("allowed_hosts") or "")
+        self.allow_hosts = (allow_hosts or env_hosts or cfg_hosts).strip()
+        self.readonly = bool(readonly or os.environ.get("VMSSH_AGENT_READONLY") == "1")
+        self.enable_audit = bool(enable_audit and os.environ.get("VMSSH_AGENT_NO_AUDIT") != "1")
+        self.audit_log = audit_log or agent_audit_log_path()
+        self._use_content_length = False
+
+    def _allowed_hosts(
+        self,
+        include_stopped: bool = False,
+        probe: bool = False,
+        include_tailscale: bool = False,
+        source: Optional[str] = None,
+        tag: Optional[str] = None,
+    ) -> List[HostEntry]:
+        hosts = discover_all_hosts(
+            self.cfg,
+            include_stopped=include_stopped,
+            probe_ssh=probe,
+            include_tailscale=include_tailscale,
+            source_filter=source,
+        )
+        hosts = filter_hosts_for_agent(hosts, self.allow_hosts, cfg=self.cfg)
+        if tag:
+            wanted = tag.lstrip("@").strip().lower()
+            hosts = [h for h in hosts if wanted in [t.lower() for t in h.tags]]
+        return hosts
+
+    def _resolve_host(self, host_query: str, include_stopped: bool = False) -> Tuple[Optional[HostEntry], str]:
+        return resolve_agent_host(
+            host_query,
+            self.cfg,
+            allow_spec=self.allow_hosts,
+            include_stopped=include_stopped,
+            include_tailscale=True,
+        )
+
+    def _audit(self, tool: str, host: str, ok: bool, summary: str, duration_ms: float, error: str = "") -> None:
+        if not self.enable_audit:
+            return
+        append_agent_audit(
+            tool=tool,
+            host=host,
+            ok=ok,
+            summary=summary,
+            duration_ms=duration_ms,
+            error=error,
+            log_path=self.audit_log,
+        )
+
+    def _execute_tool(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        t0 = time.monotonic()
+        args = arguments if isinstance(arguments, dict) else {}
+        host_arg = str(args.get("host") or "")
+
+        if self.readonly and name not in AGENT_READONLY_TOOLS:
+            err = f"Read-only mode is enabled; tool '{name}' is disabled."
+            self._audit(name, host_arg, False, "blocked (readonly)", 0.0, err)
+            return {"ok": False, "error": err}
+
+        # Redirect any stray stdout from helper functions to stderr so stdio JSON-RPC stays clean
+        with contextlib.redirect_stdout(sys.stderr):
+            try:
+                result = self._dispatch_tool(name, args)
+            except Exception as exc:
+                result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        ok = bool(result.get("ok", True))
+        summary = self._summarize_call(name, args)
+        err_str = str(result.get("error") or result.get("stderr") or "") if not ok else ""
+        self._audit(name, str(result.get("host") or host_arg), ok, summary, elapsed_ms, err_str)
+        return result
+
+    def _summarize_call(self, name: str, args: Dict[str, Any]) -> str:
+        if name == "vm_exec":
+            return f"cmd={str(args.get('command', ''))[:120]}"
+        if name in ("vm_read_file", "vm_write_file", "vm_edit_file", "vm_list_dir"):
+            return f"path={args.get('path', '')}"
+        if name == "vm_grep":
+            return f"pattern={args.get('pattern', '')} path={args.get('path', '.')}"
+        if name == "vm_power":
+            return f"action={args.get('action', '')} snapshot={args.get('snapshot_name', '')}"
+        if name.startswith("vm_bg_"):
+            return f"job_id={args.get('job_id', '')} cmd={str(args.get('command', ''))[:80]}"
+        if name.startswith("vm_tunnel_"):
+            return f"kind={args.get('kind', '')} spec={args.get('spec', '')} name={args.get('name', '')}"
+        return ""
+
+    def _dispatch_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        if name == "vm_list":
+            hosts = self._allowed_hosts(
+                include_stopped=bool(args.get("include_stopped", False)),
+                probe=bool(args.get("probe", False)),
+                include_tailscale=bool(args.get("include_tailscale", False)),
+                source=args.get("source"),
+                tag=args.get("tag"),
+            )
+            return {
+                "ok": True,
+                "count": len(hosts),
+                "scoped_allowlist": self.allow_hosts or None,
+                "readonly": self.readonly,
+                "hosts": [h.to_dict() for h in hosts],
+            }
+
+        if name == "vm_sync":
+            dyn = discover_dynamic_hosts(
+                self.cfg,
+                include_stopped=False,
+                probe_ssh=False,
+                wait_ip=bool(args.get("wait", False)),
+                include_tailscale=bool(args.get("include_tailscale", False)),
+            )
+            sync_ssh_config(dyn, self.cfg, quiet=True)
+            allowed = filter_hosts_for_agent(dyn, self.allow_hosts, cfg=self.cfg)
+            return {"ok": True, "synced_count": len(allowed), "hosts": [h.to_dict() for h in allowed]}
+
+        if name == "vm_tunnel_list":
+            return agent_tunnel_list()
+
+        if name == "vm_tunnel_stop":
+            return agent_tunnel_stop(str(args.get("name") or ""))
+
+        # Tools that operate on a target host
+        host_q = str(args.get("host") or "")
+        include_stopped = name == "vm_power"
+        host, err = self._resolve_host(host_q, include_stopped=include_stopped)
+        if not host:
+            return {"ok": False, "host": host_q, "error": err}
+
+        if name == "vm_inspect":
+            return agent_inspect_host(host, self.cfg, timeout=float(args.get("timeout") or 15.0))
+
+        if name == "vm_exec":
+            command = str(args.get("command") or "")
+            if not command.strip():
+                return {"ok": False, "host": host.alias, "error": "command is required."}
+            env_arg = args.get("env")
+            env_map = {str(k): str(v) for k, v in env_arg.items()} if isinstance(env_arg, dict) else None
+            return agent_exec_on_host(
+                host,
+                self.cfg,
+                command=command,
+                cwd=args.get("cwd"),
+                env=env_map,
+                stdin_data=args.get("stdin"),
+                timeout=float(args.get("timeout") or 60.0),
+                max_output_bytes=int(args.get("max_output_bytes") or 100_000),
+                shell=str(args.get("shell") or "auto"),
+                user_override=args.get("user"),
+                non_interactive=True,
+            )
+
+        if name == "vm_read_file":
+            return agent_read_file(
+                host,
+                self.cfg,
+                path=str(args.get("path") or ""),
+                start_line=int(args.get("start_line") or 1),
+                end_line=int(args["end_line"]) if args.get("end_line") is not None else None,
+                max_bytes=int(args.get("max_bytes") or 100_000),
+                sudo=bool(args.get("sudo", False)),
+            )
+
+        if name == "vm_write_file":
+            return agent_write_file(
+                host,
+                self.cfg,
+                path=str(args.get("path") or ""),
+                content=str(args.get("content", "")),
+                append=bool(args.get("append", False)),
+                mode=args.get("mode"),
+                sudo=bool(args.get("sudo", False)),
+                backup=bool(args.get("backup", False)),
+                create_dirs=bool(args.get("create_dirs", True)),
+            )
+
+        if name == "vm_edit_file":
+            return agent_edit_file(
+                host,
+                self.cfg,
+                path=str(args.get("path") or ""),
+                old_text=str(args.get("old_text") or ""),
+                new_text=str(args.get("new_text", "")),
+                replace_all=bool(args.get("replace_all", False)),
+                sudo=bool(args.get("sudo", False)),
+                backup=bool(args.get("backup", True)),
+            )
+
+        if name == "vm_list_dir":
+            return agent_list_dir(
+                host,
+                self.cfg,
+                path=str(args.get("path") or "."),
+                max_depth=int(args.get("max_depth") or 2),
+                max_entries=int(args.get("max_entries") or 200),
+            )
+
+        if name == "vm_grep":
+            return agent_grep(
+                host,
+                self.cfg,
+                pattern=str(args.get("pattern") or ""),
+                path=str(args.get("path") or "."),
+                glob=args.get("glob"),
+                case_sensitive=bool(args.get("case_sensitive", True)),
+                max_results=int(args.get("max_results") or 100),
+            )
+
+        if name == "vm_push":
+            return agent_push_path(
+                host,
+                self.cfg,
+                local_path=str(args.get("local_path") or ""),
+                remote_path=str(args.get("remote_path") or ""),
+            )
+
+        if name == "vm_pull":
+            return agent_pull_path(
+                host,
+                self.cfg,
+                remote_path=str(args.get("remote_path") or ""),
+                local_path=str(args.get("local_path") or "."),
+                recursive=bool(args.get("recursive", False)),
+            )
+
+        if name == "vm_bg_start":
+            return agent_bg_start(
+                host,
+                self.cfg,
+                command=str(args.get("command") or ""),
+                cwd=args.get("cwd"),
+                job_id=args.get("job_id"),
+            )
+
+        if name == "vm_bg_status":
+            return agent_bg_status(
+                host,
+                self.cfg,
+                job_id=str(args.get("job_id") or ""),
+                tail_lines=int(args.get("tail_lines") or 30),
+            )
+
+        if name == "vm_bg_logs":
+            return agent_bg_logs(
+                host,
+                self.cfg,
+                job_id=str(args.get("job_id") or ""),
+                lines=int(args.get("lines") or 100),
+            )
+
+        if name == "vm_bg_stop":
+            return agent_bg_stop(
+                host,
+                self.cfg,
+                job_id=str(args.get("job_id") or ""),
+            )
+
+        if name == "vm_tunnel_start":
+            return agent_tunnel_start(
+                host,
+                self.cfg,
+                kind=str(args.get("kind") or "local"),
+                spec_str=str(args.get("spec") or ""),
+                name=args.get("name"),
+                bind=str(args.get("bind") or "127.0.0.1"),
+            )
+
+        if name == "vm_power":
+            return agent_power_action(
+                host,
+                self.cfg,
+                action=str(args.get("action") or ""),
+                snapshot_name=args.get("snapshot_name"),
+                nogui=bool(args.get("nogui", True)),
+                hard=bool(args.get("hard", False)),
+            )
+
+        if name == "vm_fix":
+            do_fix = False if self.readonly else bool(args.get("apply_fix", False))
+            return agent_fix_host(host, self.cfg, apply_fix=do_fix)
+
+        return {"ok": False, "error": f"Unknown tool: '{name}'"}
+
+    def handle_message(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Process a single JSON-RPC 2.0 request or notification; returns response dict or None."""
+        method = msg.get("method")
+        req_id = msg.get("id")
+        is_notification = "id" not in msg
+        params = msg.get("params") or {}
+
+        if is_notification:
+            # Notifications (e.g. notifications/initialized, notifications/cancelled) expect no reply
+            return None
+
+        def _ok(result: Any) -> Dict[str, Any]:
+            return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+        def _err(code: int, message: str) -> Dict[str, Any]:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+        if method == "initialize":
+            client_ver = str(params.get("protocolVersion") or "2025-03-26")
+            proto_ver = client_ver if client_ver in self.SUPPORTED_VERSIONS else "2025-03-26"
+            return _ok({
+                "protocolVersion": proto_ver,
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"subscribe": False, "listChanged": False},
+                    "prompts": {"listChanged": False},
+                },
+                "serverInfo": {
+                    "name": "vmssh",
+                    "version": VERSION,
+                },
+                "instructions": (
+                    "vmssh MCP server for working inside local and remote VMs over SSH. "
+                    "Call vm_list to see available VMs, vm_inspect once to learn the VM's OS/user/tools, "
+                    "vm_read_file/vm_edit_file/vm_write_file for safe file edits, and vm_exec for non-interactive commands."
+                ),
+            })
+
+        if method == "ping":
+            return _ok({})
+
+        if method == "tools/list":
+            return _ok({"tools": _mcp_tool_definitions(readonly=self.readonly)})
+
+        if method == "tools/call":
+            tool_name = str(params.get("name") or "")
+            tool_args = params.get("arguments") or {}
+            if not tool_name:
+                return _err(-32602, "Missing required parameter: name")
+            known = {t["name"] for t in _mcp_tool_definitions(readonly=False)}
+            if tool_name not in known:
+                return _err(-32601, f"Unknown tool: {tool_name}")
+            res = self._execute_tool(tool_name, tool_args)
+            return _ok({
+                "content": [{"type": "text", "text": json.dumps(res, indent=2, ensure_ascii=False)}],
+                "isError": not bool(res.get("ok", True)),
+            })
+
+        if method == "resources/list":
+            return _ok({
+                "resources": [
+                    {
+                        "uri": "vmssh://hosts",
+                        "name": "Available VMs & SSH Hosts",
+                        "description": "Live JSON inventory of VMs and SSH hosts accessible to this agent.",
+                        "mimeType": "application/json",
+                    },
+                    {
+                        "uri": "vmssh://guide",
+                        "name": "vmssh Agent Operating Guide",
+                        "description": "Best practices for inspecting, editing, and running commands inside VMs.",
+                        "mimeType": "text/markdown",
+                    },
+                ]
+            })
+
+        if method == "resources/read":
+            uri = str(params.get("uri") or "")
+            if uri == "vmssh://hosts":
+                with contextlib.redirect_stdout(sys.stderr):
+                    hosts = self._allowed_hosts(include_stopped=True, probe=False, include_tailscale=True)
+                payload = json.dumps([h.to_dict() for h in hosts], indent=2)
+                return _ok({
+                    "contents": [{"uri": uri, "mimeType": "application/json", "text": payload}]
+                })
+            if uri == "vmssh://guide":
+                return _ok({
+                    "contents": [{"uri": uri, "mimeType": "text/markdown", "text": render_agent_skill_md()}]
+                })
+            return _err(-32002, f"Unknown resource URI: {uri}")
+
+        if method == "prompts/list":
+            return _ok({
+                "prompts": [
+                    {
+                        "name": "work-in-vm",
+                        "description": "Orient an agent to work safely and efficiently inside a specific VM.",
+                        "arguments": [
+                            {"name": "host", "description": "Optional target VM alias", "required": False},
+                            {"name": "task", "description": "Optional task description", "required": False},
+                        ],
+                    }
+                ]
+            })
+
+        if method == "prompts/get":
+            prompt_name = str(params.get("name") or "")
+            pargs = params.get("arguments") or {}
+            if prompt_name != "work-in-vm":
+                return _err(-32602, f"Unknown prompt: {prompt_name}")
+            host_obj: Optional[HostEntry] = None
+            hq = str(pargs.get("host") or "").strip()
+            if hq:
+                with contextlib.redirect_stdout(sys.stderr):
+                    host_obj, _ = self._resolve_host(hq, include_stopped=True)
+            prompt_text = render_agent_prompt(
+                host=host_obj,
+                use_mcp=True,
+                task=str(pargs.get("task") or ""),
+                allow_hosts=self.allow_hosts,
+                readonly=self.readonly,
+            )
+            return _ok({
+                "description": "VM agent handoff prompt",
+                "messages": [{"role": "user", "content": {"type": "text", "text": prompt_text}}],
+            })
+
+        return _err(-32601, f"Method not found: {method}")
+
+    def _read_message(self, stream: Any) -> Optional[Dict[str, Any]]:
+        while True:
+            line = stream.readline()
+            if not line:
+                return None
+            if isinstance(line, str):
+                line_bytes = line.encode("utf-8")
+            else:
+                line_bytes = line
+            stripped = line_bytes.strip()
+            if not stripped:
+                continue
+            # Support LSP/Content-Length framing if a client sends it
+            if stripped.lower().startswith(b"content-length:"):
+                self._use_content_length = True
+                try:
+                    length = int(stripped.split(b":", 1)[1].strip())
+                except ValueError:
+                    continue
+                while True:
+                    hdr = stream.readline()
+                    if not hdr or hdr in (b"\r\n", b"\n", "\r\n", "\n"):
+                        break
+                body = stream.read(length)
+                if not body:
+                    return None
+                raw_text = body.decode("utf-8", errors="replace") if isinstance(body, bytes) else body
+                return json.loads(raw_text)
+            # Standard MCP stdio: newline-delimited JSON-RPC 2.0
+            raw_text = stripped.decode("utf-8", errors="replace")
+            return json.loads(raw_text)
+
+    def _write_message(self, stream: Any, payload: Dict[str, Any]) -> None:
+        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if self._use_content_length:
+            header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
+            stream.write(header + encoded)
+        else:
+            stream.write(encoded + b"\n")
+        stream.flush()
+
+    def serve_stdio(self, in_stream: Any = None, out_stream: Any = None) -> int:
+        r_stream = in_stream if in_stream is not None else sys.stdin.buffer
+        w_stream = out_stream if out_stream is not None else sys.stdout.buffer
+        while True:
+            try:
+                msg = self._read_message(r_stream)
+            except json.JSONDecodeError as exc:
+                self._write_message(w_stream, {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                })
+                continue
+            except KeyboardInterrupt:
+                return 0
+            if msg is None:
+                return 0
+            if not isinstance(msg, dict):
+                self._write_message(w_stream, {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Invalid Request"},
+                })
+                continue
+            resp = self.handle_message(msg)
+            if resp is not None:
+                self._write_message(w_stream, resp)
+
+
+def cmd_mcp(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    server = VmsshMCPServer(
+        cfg=cfg,
+        allow_hosts=getattr(args, "hosts", "") or "",
+        readonly=bool(getattr(args, "readonly", False)),
+        enable_audit=not bool(getattr(args, "no_audit", False)),
+        audit_log=Path(args.audit_log).expanduser() if getattr(args, "audit_log", None) else None,
+    )
+    return server.serve_stdio()
+
+
+# --- 1-Command Agent Client Setup & Management (`vmssh agent`) ---
+
+AGENT_CLIENTS = (
+    "claude-code",
+    "claude-desktop",
+    "cursor",
+    "windsurf",
+    "vscode",
+    "codex",
+    "gemini",
+    "antigravity",
+)
+
+
+def _agent_mcp_command_spec(
+    allow_hosts: str = "",
+    readonly: bool = False,
+    no_audit: bool = False,
+) -> Tuple[str, List[str]]:
+    """
+    Build an absolute command + args tuple for launching `vmssh mcp`.
+    Uses sys.executable + resolved vmssh.py so GUI apps (Claude Desktop, Cursor,
+    Windsurf, VS Code) never fail when ~/.local/bin is missing from their GUI PATH.
+    """
+    py_exe = sys.executable or shutil.which("python3") or "python3"
+    script_path = str(Path(__file__).resolve())
+    args: List[str] = [script_path, "mcp"]
+    if allow_hosts:
+        args.extend(["--hosts", allow_hosts])
+    if readonly:
+        args.append("--readonly")
+    if no_audit:
+        args.append("--no-audit")
+    return py_exe, args
+
+
+def _agent_client_specs() -> Dict[str, Dict[str, Any]]:
+    home = home_dir()
+    if IS_MACOS:
+        claude_desktop_cfg = home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+        claude_desktop_detect = home / "Library" / "Application Support" / "Claude"
+    elif IS_WINDOWS:
+        appdata = Path(os.environ.get("APPDATA") or str(home / "AppData" / "Roaming"))
+        claude_desktop_cfg = appdata / "Claude" / "claude_desktop_config.json"
+        claude_desktop_detect = appdata / "Claude"
+    else:
+        xdg = Path(os.environ.get("XDG_CONFIG_HOME") or str(home / ".config"))
+        claude_desktop_cfg = xdg / "Claude" / "claude_desktop_config.json"
+        claude_desktop_detect = xdg / "Claude"
+
+    return {
+        "claude-code": {
+            "label": "Claude Code",
+            "path": home / ".claude.json",
+            "format": "json",
+            "root_key": "mcpServers",
+            "include_type": True,
+            "detect_paths": [home / ".claude.json", home / ".claude"],
+            "detect_bins": ["claude"],
+        },
+        "claude-desktop": {
+            "label": "Claude Desktop",
+            "path": claude_desktop_cfg,
+            "format": "json",
+            "root_key": "mcpServers",
+            "include_type": False,
+            "detect_paths": [claude_desktop_cfg, claude_desktop_detect],
+            "detect_bins": [],
+        },
+        "cursor": {
+            "label": "Cursor",
+            "path": home / ".cursor" / "mcp.json",
+            "format": "json",
+            "root_key": "mcpServers",
+            "include_type": False,
+            "detect_paths": [home / ".cursor"],
+            "detect_bins": ["cursor"],
+        },
+        "windsurf": {
+            "label": "Windsurf",
+            "path": home / ".codeium" / "windsurf" / "mcp_config.json",
+            "format": "json",
+            "root_key": "mcpServers",
+            "include_type": False,
+            "detect_paths": [home / ".codeium" / "windsurf"],
+            "detect_bins": ["windsurf"],
+        },
+        "vscode": {
+            "label": "VS Code (workspace .vscode/mcp.json)",
+            "path": Path.cwd() / ".vscode" / "mcp.json",
+            "format": "json",
+            "root_key": "servers",
+            "include_type": True,
+            "detect_paths": [Path.cwd() / ".vscode"],
+            "detect_bins": [],
+        },
+        "codex": {
+            "label": "OpenAI Codex CLI",
+            "path": home / ".codex" / "config.toml",
+            "format": "toml",
+            "root_key": "mcp_servers",
+            "include_type": False,
+            "detect_paths": [home / ".codex"],
+            "detect_bins": ["codex"],
+        },
+        "gemini": {
+            "label": "Gemini CLI",
+            "path": home / ".gemini" / "settings.json",
+            "format": "json",
+            "root_key": "mcpServers",
+            "include_type": False,
+            "detect_paths": [home / ".gemini" / "settings.json"],
+            "detect_bins": ["gemini"],
+        },
+        "antigravity": {
+            "label": "Antigravity",
+            "path": home / ".gemini" / "antigravity" / "mcp_config.json",
+            "format": "json",
+            "root_key": "mcpServers",
+            "include_type": False,
+            "detect_paths": [home / ".gemini" / "antigravity"],
+            "detect_bins": ["agy"],
+        },
+    }
+
+
+def _toml_escape(s: str) -> str:
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _upsert_toml_mcp_server(content: str, server_name: str, command: str, args: Sequence[str]) -> str:
+    header = f"[mcp_servers.{server_name}]"
+    args_lit = "[" + ", ".join(_toml_escape(a) for a in args) + "]"
+    block_lines = [
+        header,
+        f"command = {_toml_escape(command)}",
+        f"args = {args_lit}",
+    ]
+    lines = content.splitlines()
+    out: List[str] = []
+    i = 0
+    replaced = False
+    while i < len(lines):
+        stripped = lines[i].strip()
+        if stripped == header:
+            replaced = True
+            out.extend(block_lines)
+            i += 1
+            while i < len(lines) and not lines[i].strip().startswith("["):
+                i += 1
+            continue
+        out.append(lines[i])
+        i += 1
+    if not replaced:
+        if out and out[-1].strip():
+            out.append("")
+        out.extend(block_lines)
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def _remove_toml_mcp_server(content: str, server_name: str) -> Tuple[str, bool]:
+    header = f"[mcp_servers.{server_name}]"
+    lines = content.splitlines()
+    out: List[str] = []
+    i = 0
+    removed = False
+    while i < len(lines):
+        if lines[i].strip() == header:
+            removed = True
+            i += 1
+            while i < len(lines) and not lines[i].strip().startswith("["):
+                i += 1
+            continue
+        out.append(lines[i])
+        i += 1
+    return ("\n".join(out).rstrip("\n") + "\n") if out else "", removed
+
+
+def _read_client_mcp_entry(spec: Dict[str, Any], server_name: str) -> Optional[Dict[str, Any]]:
+    path: Path = spec["path"]
+    if not path.is_file():
+        return None
+    if spec["format"] == "json":
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        bucket = data.get(spec["root_key"])
+        if isinstance(bucket, dict) and isinstance(bucket.get(server_name), dict):
+            return bucket[server_name]
+        return None
+    # TOML
+    text = path.read_text(encoding="utf-8", errors="replace")
+    header = f"[mcp_servers.{server_name}]"
+    lines = text.splitlines()
+    for i, ln in enumerate(lines):
+        if ln.strip() == header:
+            info: Dict[str, Any] = {"configured": True}
+            for sub in lines[i + 1:]:
+                s = sub.strip()
+                if s.startswith("["):
+                    break
+                if s.startswith("command") and "=" in s:
+                    info["command"] = s.split("=", 1)[1].strip().strip('"')
+                elif s.startswith("args") and "=" in s:
+                    info["args_raw"] = s.split("=", 1)[1].strip()
+            return info
+    return None
+
+
+def configure_agent_client(
+    client_id: str,
+    server_name: str = "vmssh",
+    allow_hosts: str = "",
+    readonly: bool = False,
+    no_audit: bool = False,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    specs = _agent_client_specs()
+    if client_id not in specs:
+        return {"ok": False, "client": client_id, "error": f"Unknown client '{client_id}'."}
+    spec = specs[client_id]
+    path: Path = spec["path"]
+    command, args = _agent_mcp_command_spec(allow_hosts=allow_hosts, readonly=readonly, no_audit=no_audit)
+
+    entry: Dict[str, Any] = {"command": command, "args": args}
+    if spec.get("include_type"):
+        entry = {"type": "stdio", "command": command, "args": args}
+
+    if spec["format"] == "json":
+        data: Dict[str, Any] = {}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                if not dry_run:
+                    shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
+        root_key = spec["root_key"]
+        if not isinstance(data.get(root_key), dict):
+            data[root_key] = {}
+        data[root_key][server_name] = entry
+        rendered = json.dumps(data, indent=2) + "\n"
+    else:
+        existing = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+        rendered = _upsert_toml_mcp_server(existing, server_name, command, args)
+
+    if not dry_run:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(rendered, encoding="utf-8")
+        os.replace(tmp, path)
+
+    return {
+        "ok": True,
+        "client": client_id,
+        "label": spec["label"],
+        "path": str(path),
+        "server_name": server_name,
+        "command": command,
+        "args": args,
+        "dry_run": dry_run,
+    }
+
+
+def unconfigure_agent_client(
+    client_id: str,
+    server_name: str = "vmssh",
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    specs = _agent_client_specs()
+    if client_id not in specs:
+        return {"ok": False, "client": client_id, "error": f"Unknown client '{client_id}'."}
+    spec = specs[client_id]
+    path: Path = spec["path"]
+    if not path.is_file():
+        return {"ok": True, "client": client_id, "removed": False, "path": str(path)}
+
+    if spec["format"] == "json":
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            return {"ok": False, "client": client_id, "error": f"Could not parse {path}: {exc}"}
+        root_key = spec["root_key"]
+        bucket = data.get(root_key) if isinstance(data, dict) else None
+        if not isinstance(bucket, dict) or server_name not in bucket:
+            return {"ok": True, "client": client_id, "removed": False, "path": str(path)}
+        del bucket[server_name]
+        if not dry_run:
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        return {"ok": True, "client": client_id, "removed": True, "path": str(path)}
+
+    existing = path.read_text(encoding="utf-8", errors="replace")
+    updated, removed = _remove_toml_mcp_server(existing, server_name)
+    if removed and not dry_run:
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(updated, encoding="utf-8")
+        os.replace(tmp, path)
+    return {"ok": True, "client": client_id, "removed": removed, "path": str(path)}
+
+
+def default_agent_skill_path(custom_dir: Optional[str] = None) -> Path:
+    if custom_dir:
+        p = Path(custom_dir).expanduser()
+        return p if p.name.lower() == "skill.md" else (p / "vmssh" / "SKILL.md")
+    return home_dir() / ".agents" / "skills" / "vmssh" / "SKILL.md"
+
+
+def install_agent_skill(custom_dir: Optional[str] = None, dry_run: bool = False) -> Path:
+    target = default_agent_skill_path(custom_dir)
+    if not dry_run:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(render_agent_skill_md(), encoding="utf-8")
+    return target
+
+
+def _print_mcp_snippets(server_name: str, allow_hosts: str, readonly: bool, no_audit: bool) -> None:
+    command, args = _agent_mcp_command_spec(allow_hosts=allow_hosts, readonly=readonly, no_audit=no_audit)
+    cli_flags = []
+    if allow_hosts:
+        cli_flags.extend(["--hosts", allow_hosts])
+    if readonly:
+        cli_flags.append("--readonly")
+    if no_audit:
+        cli_flags.append("--no-audit")
+    flag_str = (" " + " ".join(shlex.quote(x) for x in cli_flags)) if cli_flags else ""
+
+    json_snippet = json.dumps(
+        {"mcpServers": {server_name: {"command": command, "args": args}}},
+        indent=2,
+    )
+    vscode_snippet = json.dumps(
+        {"servers": {server_name: {"type": "stdio", "command": command, "args": args}}},
+        indent=2,
+    )
+    toml_snippet = _upsert_toml_mcp_server("", server_name, command, args).strip()
+
+    print(c_bold("1. Claude Code (CLI):"))
+    print(f"   claude mcp add {server_name} -- vmssh mcp{flag_str}")
+    print()
+    print(c_bold("2. Cursor / Claude Desktop / Windsurf / Gemini CLI / Antigravity (JSON):"))
+    print(json_snippet)
+    print()
+    print(c_bold("3. VS Code (.vscode/mcp.json):"))
+    print(vscode_snippet)
+    print()
+    print(c_bold("4. OpenAI Codex (~/.codex/config.toml):"))
+    print(toml_snippet)
+
+
+def cmd_agent(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    action = getattr(args, "agent_action", "status") or "status"
+
+    if action == "mcp":
+        return cmd_mcp(args, cfg)
+
+    if action in ("setup", "connect", "install"):
+        client = (getattr(args, "client", None) or "auto").strip().lower()
+        server_name = sanitize_alias(getattr(args, "name", None) or "vmssh")
+        allow_hosts = (getattr(args, "hosts", None) or "").strip()
+        readonly = bool(getattr(args, "readonly", False))
+        no_audit = bool(getattr(args, "no_audit", False))
+        dry_run = bool(getattr(args, "dry_run", False))
+
+        if client == "print":
+            _print_mcp_snippets(server_name, allow_hosts, readonly, no_audit)
+            return 0
+
+        specs = _agent_client_specs()
+        selected: List[str] = []
+        if client == "all":
+            selected = list(AGENT_CLIENTS)
+        elif client == "auto":
+            for cid, sp in specs.items():
+                if cid == "vscode":
+                    # Only auto-include workspace .vscode if it already exists
+                    if (Path.cwd() / ".vscode").is_dir():
+                        selected.append(cid)
+                    continue
+                found_path = any(Path(p).exists() for p in sp["detect_paths"])
+                found_bin = any(shutil.which(b) for b in sp["detect_bins"])
+                if found_path or found_bin:
+                    selected.append(cid)
+        elif client in specs:
+            selected = [client]
+        else:
+            log_fail(f"Unknown client '{client}'. Choose one of: auto, {', '.join(AGENT_CLIENTS)}, all, print")
+            return 2
+
+        if allow_hosts and not dry_run:
+            cfg.setdefault("agent", {})["allowed_hosts"] = allow_hosts
+            save_config(cfg)
+
+        if getattr(args, "defaults", False) and not dry_run:
+            write_defaults_conf()
+            log_ok("Installed fast SSH multiplexing & keepalive defaults (~/.ssh/config.d/zz-vmssh-defaults.conf).")
+
+        configured_results: List[Dict[str, Any]] = []
+        if selected:
+            for cid in selected:
+                res = configure_agent_client(
+                    cid,
+                    server_name=server_name,
+                    allow_hosts=allow_hosts,
+                    readonly=readonly,
+                    no_audit=no_audit,
+                    dry_run=dry_run,
+                )
+                configured_results.append(res)
+                if res["ok"]:
+                    verb = "Would configure" if dry_run else "Configured"
+                    log_ok(f"{verb} {c_bold(res['label'])} -> {res['path']}")
+                else:
+                    log_fail(f"Failed to configure {cid}: {res.get('error')}")
+        else:
+            log_warn("No AI agent client config directories detected automatically.")
+            print()
+            _print_mcp_snippets(server_name, allow_hosts, readonly, no_audit)
+            print()
+            log_info("Or target a specific client directly, e.g.: `vmssh agent setup cursor` or `vmssh agent setup claude-code`")
+
+        if not getattr(args, "no_skill", False):
+            skill_path = install_agent_skill(custom_dir=getattr(args, "skill_dir", None), dry_run=dry_run)
+            verb = "Would install" if dry_run else "Installed"
+            log_ok(f"{verb} portable Agent Skill -> {skill_path}")
+
+        if not dry_run and not ssh_defaults_conf_path().is_file() and not IS_WINDOWS:
+            log_info("Tip: run `vmssh fix --defaults` once to enable SSH ControlMaster multiplexing (makes agent commands ~10x faster).")
+        if allow_hosts:
+            log_info(f"Host allowlist scope applied: {c_bold(allow_hosts)}")
+        if readonly:
+            log_info("Read-only mode enabled (write/exec/power tools disabled).")
+        if selected and not dry_run:
+            log_info("Restart or reload your AI agent client to pick up the new `vmssh` MCP tools.")
         return 0
-    return _open_ssh_session(vm, cfg)
+
+    if action == "uninstall":
+        client = (getattr(args, "client", None) or "all").strip().lower()
+        server_name = sanitize_alias(getattr(args, "name", None) or "vmssh")
+        dry_run = bool(getattr(args, "dry_run", False))
+        specs = _agent_client_specs()
+        targets = list(AGENT_CLIENTS) if client in ("all", "auto") else [client]
+        removed_any = False
+        for cid in targets:
+            if cid not in specs:
+                log_fail(f"Unknown client '{cid}'.")
+                return 2
+            res = unconfigure_agent_client(cid, server_name=server_name, dry_run=dry_run)
+            if res.get("removed"):
+                removed_any = True
+                verb = "Would remove" if dry_run else "Removed"
+                log_ok(f"{verb} '{server_name}' from {specs[cid]['label']} ({res['path']})")
+        if getattr(args, "remove_skill", False):
+            sp = default_agent_skill_path(getattr(args, "skill_dir", None))
+            if sp.is_file():
+                if not dry_run:
+                    sp.unlink()
+                log_ok(f"{'Would remove' if dry_run else 'Removed'} Agent Skill: {sp}")
+                removed_any = True
+        if not removed_any:
+            log_info(f"No '{server_name}' MCP entries found to remove.")
+        return 0
+
+    if action == "skill":
+        sub = (getattr(args, "client", None) or "install").strip().lower()
+        if sub == "print":
+            sys.stdout.write(render_agent_skill_md())
+            return 0
+        if sub == "install":
+            sp = install_agent_skill(custom_dir=getattr(args, "skill_dir", None), dry_run=bool(getattr(args, "dry_run", False)))
+            log_ok(f"Installed vmssh Agent Skill -> {sp}")
+            log_info("Agents with skill discovery (Claude Code, Codex, Antigravity, Cursor, etc.) will automatically load it.")
+            return 0
+        log_fail(f"Unknown skill action '{sub}'. Use `vmssh agent skill install` or `vmssh agent skill print`.")
+        return 2
+
+    if action == "prompt":
+        target = getattr(args, "client", None) or getattr(args, "target", None) or ""
+        host_obj: Optional[HostEntry] = None
+        if target:
+            host_obj, err = resolve_agent_host(target, cfg, include_stopped=True, include_tailscale=True)
+            if not host_obj:
+                log_fail(err)
+                return 1
+        use_mcp = not bool(getattr(args, "cli", False))
+        prompt_text = render_agent_prompt(
+            host=host_obj,
+            use_mcp=use_mcp,
+            task=getattr(args, "task", "") or "",
+            allow_hosts=(getattr(args, "hosts", None) or "").strip(),
+            readonly=bool(getattr(args, "readonly", False)),
+        )
+        print(prompt_text)
+        if not getattr(args, "no_copy", False) and copy_to_clipboard(prompt_text):
+            log_ok("Copied agent handoff prompt to clipboard!")
+        return 0
+
+    if action == "audit":
+        lp = agent_audit_log_path()
+        if getattr(args, "clear", False):
+            if lp.is_file():
+                lp.unlink()
+                log_ok(f"Cleared agent audit log: {lp}")
+            else:
+                log_info("Agent audit log is already empty.")
+            return 0
+        entries = read_agent_audit(
+            limit=int(getattr(args, "tail", 30) or 30),
+            host_filter=getattr(args, "host_filter", "") or "",
+            log_path=lp,
+        )
+        if getattr(args, "json", False):
+            print(json.dumps({"log_path": str(lp), "entries": entries}, indent=2))
+            return 0
+        if not entries:
+            log_info(f"No agent audit entries recorded yet ({lp}).")
+            return 0
+        headers = ["TIME (UTC)", "TOOL", "HOST", "STATUS", "MS", "SUMMARY"]
+        rows: List[List[str]] = []
+        for e in entries:
+            st = c_green("OK") if e.get("ok") else c_red("ERR")
+            ms = f"{e['duration_ms']:.0f}" if e.get("duration_ms") is not None else "-"
+            summ = str(e.get("summary") or e.get("error") or "-")
+            if len(summ) > 64:
+                summ = summ[:61] + "..."
+            rows.append([str(e.get("ts", "-")), str(e.get("tool", "-")), str(e.get("host") or "-"), st, ms, summ])
+        print_table(headers, rows)
+        log_info(f"Audit log: {lp}")
+        return 0
+
+    # Default: `vmssh agent status`
+    server_name = sanitize_alias(getattr(args, "name", None) or "vmssh")
+    specs = _agent_client_specs()
+    client_rows: List[Dict[str, Any]] = []
+    for cid, sp in specs.items():
+        entry = _read_client_mcp_entry(sp, server_name)
+        detected = any(Path(p).exists() for p in sp["detect_paths"]) or any(shutil.which(b) for b in sp["detect_bins"])
+        client_rows.append({
+            "client": cid,
+            "label": sp["label"],
+            "detected": detected,
+            "configured": entry is not None,
+            "path": str(sp["path"]),
+            "entry": entry,
+        })
+
+    skill_path = default_agent_skill_path()
+    skill_installed = skill_path.is_file()
+    mux_enabled = ssh_defaults_conf_path().is_file()
+    allow_cfg = os.environ.get("VMSSH_AGENT_HOSTS") or str((cfg.get("agent") or {}).get("allowed_hosts") or "")
+    all_hosts = discover_all_hosts(cfg, include_stopped=False, probe_ssh=False, include_tailscale=True)
+    allowed_hosts = filter_hosts_for_agent(all_hosts, allow_cfg, cfg=cfg)
+    audit_entries = read_agent_audit(limit=0)
+
+    if getattr(args, "json", False):
+        print(json.dumps({
+            "clients": client_rows,
+            "skill_installed": skill_installed,
+            "skill_path": str(skill_path),
+            "multiplexing_defaults": mux_enabled,
+            "allowed_hosts_scope": allow_cfg or "all",
+            "reachable_hosts_count": len(allowed_hosts),
+            "audit_log_path": str(agent_audit_log_path()),
+            "audit_entries_count": len(audit_entries),
+        }, indent=2))
+        return 0
+
+    print(c_bold("vmssh AI Agent Status"))
+    print()
+    headers = ["CLIENT", "STATUS", "CONFIG PATH"]
+    rows = []
+    for cr in client_rows:
+        if cr["configured"]:
+            st = c_green("CONFIGURED")
+        elif cr["detected"]:
+            st = c_yellow("DETECTED (not wired)")
+        else:
+            st = c_dim("not detected")
+        rows.append([cr["client"], st, cr["path"]])
+    print_table(headers, rows)
+    print()
+    print(f"  Agent Skill   : {c_green('INSTALLED') if skill_installed else c_yellow('NOT INSTALLED')} ({skill_path})")
+    print(f"  SSH Fast Mux  : {c_green('ENABLED') if mux_enabled else c_yellow('OPTIONAL')} (`vmssh fix --defaults` speeds up repeated agent commands)")
+    print(f"  Host Scope    : {c_bold(allow_cfg) if allow_cfg else 'all'} ({len(allowed_hosts)} host(s) currently visible)")
+    print(f"  Audit Log     : {len(audit_entries)} call(s) recorded ({agent_audit_log_path()})")
+    if not any(cr["configured"] for cr in client_rows):
+        print()
+        log_info("Connect your AI agent(s) in one command: `vmssh agent setup`  (or `vmssh agent setup --hosts source:vmware`)")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -5500,8 +9082,10 @@ KNOWN_SUBCOMMANDS = {
     "tunnel", "tun", "t", "_tunnel-worker",
     "copy-id", "key", "keys",
     "exec", "run", "push", "pull", "cp",
+    "inspect", "read", "write", "edit", "bg",
+    "mcp", "agent",
     "alias", "bootstrap", "power", "forget",
-    "cyberpatriot", "cpat", "cpvm",
+    "tailscale", "ts",
 }
 
 TUNNEL_ACTIONS = {"local", "remote", "socks", "ls", "list", "status", "stop", "logs"}
@@ -5510,18 +9094,21 @@ TUNNEL_ACTIONS = {"local", "remote", "socks", "ls", "list", "status", "stop", "l
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="vmssh",
-        description="General-purpose SSH toolkit, troubleshooter, tunnel manager, and local VM/container auto-discovery CLI.",
+        description="General-purpose SSH toolkit, troubleshooter, tunnel manager, AI agent VM bridge (MCP), and local VM/container auto-discovery CLI.",
         epilog=(
             "Common workflows:\n"
             "  vmssh                                 Interactive fuzzy picker across all SSH hosts & local VMs\n"
             "  vmssh <host> [--reconnect] [--tmux]   Connect to any host (with optional auto-reconnect / tmux)\n"
+            "  vmssh agent setup                     Connect Claude/Cursor/Codex/Gemini/VS Code/Antigravity to VMs via MCP\n"
+            "  vmssh mcp [--hosts source:vmware]     Run built-in zero-dependency MCP stdio server for AI agents\n"
+            "  vmssh inspect <host> --json           Single-call OS/user/sudo/tools snapshot of a VM\n"
+            "  vmssh exec <host> --json -- <cmd>     Run non-interactive commands with structured JSON output\n"
+            "  vmssh edit <host>:/path --find A --replace B  Safe exact-match remote file edit with diff\n"
             "  vmssh fix <host> [--fix]              Diagnose broken SSH (ssh -vvv parser) & auto-fix local issues\n"
             "  vmssh fix --defaults                  Install resilient keepalive / keychain / ControlMaster defaults\n"
             "  vmssh add prod ubuntu@1.2.3.4 -t web  Add a clean managed host to ~/.ssh/config.d/vmssh-hosts.conf\n"
             "  vmssh tunnel prod 15432:5432 -d       Start a background auto-reconnecting port forward\n"
-            "  vmssh copy-id user@host               Cross-platform SSH key installer (Linux & Windows)\n"
-            "  vmssh forget <host>                   Clean stale host keys from known_hosts (after rebuild/revert)\n"
-            "  vmssh exec @prod -- uptime            Run commands in parallel across hosts or @tag groups\n"
+            "  vmssh tailscale                       Install Tailscale, start daemon, log in cleanly, and sync peers\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -5645,7 +9232,101 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("-u", "--user", help="Override SSH username")
     sp.add_argument("--source", choices=["config", "managed", "vmware", "docker", "vbox", "multipass", "utm", "tailscale"], help="Restrict targets to a source")
     sp.add_argument("--timeout", type=float, default=60.0, help="Per-host command timeout in seconds")
-    sp.add_argument("command", nargs=argparse.REMAINDER, help="Command to execute (prefix with --)")
+    sp.add_argument("--cwd", help="Working directory inside the VM/remote host")
+    sp.add_argument("--env", action="append", metavar="KEY=VAL", help="Environment variable to export (repeatable)")
+    sp.add_argument("--script", help="Execute a local script file on the remote host(s)")
+    sp.add_argument("--stdin", action="store_true", help="Pipe local stdin to the remote command")
+    sp.add_argument("--shell", choices=["auto", "sh", "bash", "powershell", "cmd"], default="auto", help="Remote shell interpreter")
+    sp.add_argument("--max-output", type=int, default=0, help="Max stdout/stderr bytes per host (0 = unlimited)")
+    sp.add_argument("--json", action="store_true", help="Output structured JSON (ideal for AI agents & scripts)")
+    sp.add_argument("--raw", action="store_true", help="Output raw stdout/stderr without decorative banners")
+    sp.add_argument("command", nargs="*", help="Command to execute (prefix with --)")
+
+    # inspect
+    sp = sub.add_parser("inspect", help="Gather a single-call OS, user, sudo, hardware, and tools summary of a VM")
+    sp.add_argument("target", help="Host alias or user@host")
+    sp.add_argument("--timeout", type=float, default=15.0, help="Probe timeout in seconds")
+    sp.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    # read
+    sp = sub.add_parser("read", help="Read a text file from a VM (`<host>:<path>`) with optional line range")
+    sp.add_argument("target", help="Remote file as <host>:<path>")
+    sp.add_argument("--start", type=int, default=1, help="1-indexed first line to read (default: 1)")
+    sp.add_argument("--end", type=int, default=None, help="1-indexed last line to read (inclusive)")
+    sp.add_argument("--max-bytes", type=int, default=100_000, help="Maximum bytes to return (default: 100000)")
+    sp.add_argument("--sudo", action="store_true", help="Use passwordless sudo on Linux")
+    sp.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    # write
+    sp = sub.add_parser("write", help="Safely write or append text to a remote file (`<host>:<path>`)")
+    sp.add_argument("target", help="Remote file as <host>:<path>")
+    sp.add_argument("--content", default=None, help="Text content to write (reads stdin if omitted)")
+    sp.add_argument("--from-file", help="Read content from a local UTF-8 file")
+    sp.add_argument("--append", action="store_true", help="Append instead of overwriting")
+    sp.add_argument("--mode", help="Optional POSIX octal mode (e.g. 0644 or 0755)")
+    sp.add_argument("--sudo", action="store_true", help="Use passwordless sudo on Linux")
+    sp.add_argument("--backup", action="store_true", help="Create a .bak copy if the file exists")
+    sp.add_argument("--no-mkdir", action="store_true", help="Do not create missing parent directories")
+    sp.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    # edit
+    sp = sub.add_parser("edit", help="Safe exact-match search-and-replace edit of a remote file (`<host>:<path>`)")
+    sp.add_argument("target", help="Remote file as <host>:<path>")
+    sp.add_argument("--find", required=True, help="Exact existing text to replace")
+    sp.add_argument("--replace", required=True, help="Replacement text")
+    sp.add_argument("--all", action="store_true", help="Replace all occurrences instead of requiring a unique match")
+    sp.add_argument("--sudo", action="store_true", help="Use passwordless sudo on Linux")
+    sp.add_argument("--no-backup", action="store_true", help="Skip creating a .bak backup file")
+    sp.add_argument("--json", action="store_true", help="Output structured JSON with unified diff")
+
+    # bg (remote background jobs)
+    sp = sub.add_parser("bg", help="Start, check, view logs, or stop detached background jobs inside a VM")
+    sp.add_argument("bg_action", choices=["start", "status", "logs", "stop"], help="Background job action")
+    sp.add_argument("target", help="Host alias")
+    sp.add_argument("--job", dest="job_id", help="Job ID (optional for start; required for status/logs/stop)")
+    sp.add_argument("--cwd", help="Working directory inside the VM (for start)")
+    sp.add_argument("--lines", type=int, default=40, help="Log lines to return (for status/logs)")
+    sp.add_argument("--json", action="store_true", help="Output structured JSON")
+    sp.add_argument("command", nargs="*", help="Command to run in background (for start, prefix with --)")
+
+    # mcp (built-in zero-dependency MCP stdio server)
+    sp = sub.add_parser("mcp", help="Run the built-in zero-dependency MCP server over stdio for AI agents")
+    sp.add_argument("--hosts", help="Restrict agent access to matching hosts/tags/sources (e.g. source:vmware,@lab)")
+    sp.add_argument("--readonly", action="store_true", help="Expose only read-only tools (disables exec/write/edit/power)")
+    sp.add_argument("--audit-log", help="Custom JSONL audit log path (default: ~/.config/vmssh/agent-audit.jsonl)")
+    sp.add_argument("--no-audit", action="store_true", help="Disable agent tool call audit logging")
+
+    # agent (1-command agent client onboarding, skill, prompt, audit, status)
+    sp = sub.add_parser("agent", help="Connect AI agents to your VMs (MCP setup, status, handoff prompt, skill, audit)")
+    sp.add_argument(
+        "agent_action",
+        nargs="?",
+        default="status",
+        choices=["setup", "connect", "install", "status", "prompt", "skill", "audit", "uninstall", "mcp"],
+        help="Action: setup/connect, status, prompt, skill, audit, uninstall, mcp",
+    )
+    sp.add_argument(
+        "client",
+        nargs="?",
+        help="Client for setup/uninstall (auto|claude-code|claude-desktop|cursor|windsurf|vscode|codex|gemini|antigravity|all|print), host for prompt, or install|print for skill",
+    )
+    sp.add_argument("--hosts", help="Restrict MCP server to matching hosts/tags/sources (e.g. source:vmware,@lab)")
+    sp.add_argument("--readonly", action="store_true", help="Configure MCP server in read-only mode")
+    sp.add_argument("--name", default="vmssh", help="MCP server entry name in client configs (default: vmssh)")
+    sp.add_argument("--defaults", action="store_true", help="Also install fast SSH multiplexing defaults during setup")
+    sp.add_argument("--no-skill", action="store_true", help="Skip installing the portable Agent Skill during setup")
+    sp.add_argument("--remove-skill", action="store_true", help="Also remove the installed Agent Skill during uninstall")
+    sp.add_argument("--skill-dir", help="Custom skills directory (default: ~/.agents/skills)")
+    sp.add_argument("--dry-run", action="store_true", help="Preview config changes without writing files")
+    sp.add_argument("--cli", action="store_true", help="Generate CLI-mode instructions instead of MCP (for `agent prompt`)")
+    sp.add_argument("--task", help="Optional task description to include in `agent prompt`")
+    sp.add_argument("--no-copy", action="store_true", help="Do not copy generated prompt to clipboard")
+    sp.add_argument("--tail", type=int, default=30, help="Number of audit entries to display (for `agent audit`)")
+    sp.add_argument("--host", dest="host_filter", help="Filter audit log entries by host alias")
+    sp.add_argument("--clear", action="store_true", help="Clear the agent audit log (for `agent audit`)")
+    sp.add_argument("--audit-log", help="Custom JSONL audit log path (for `agent mcp`)")
+    sp.add_argument("--no-audit", action="store_true", help="Disable agent audit logging")
+    sp.add_argument("--json", action="store_true", help="Output structured JSON")
 
     # push / cp
     sp = sub.add_parser("push", aliases=["cp"], help="Copy a local file/folder to one, `@tag`, or `all` hosts")
@@ -5704,23 +9385,28 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("path", help="Add vmssh install directory to your shell rc / User PATH")
     sp.add_argument("--bin-dir", help="Custom bin directory (default: ~/.local/bin or %%LOCALAPPDATA%%\\vmssh)")
 
-    # cyberpatriot (guided all-in-one VMware CyberPatriot workflow)
+    # tailscale (bug-free install, daemon recovery, login & peer sync)
     sp = sub.add_parser(
-        "cyberpatriot",
-        aliases=["cpat", "cpvm"],
-        help="Guided 1-command setup & SSH for VMware CyberPatriot VMs (find, boot, enable SSH, connect)",
+        "tailscale",
+        aliases=["ts"],
+        help="Install Tailscale, start/fix daemon, log in cleanly, and sync peers",
     )
-    sp.add_argument("target", nargs="?", help="Optional VM alias, partial name, .vmx path, or folder")
-    sp.add_argument("--scan", help="Extra folder to scan for CyberPatriot .vmx files (saved for future runs)")
-    sp.add_argument("--oneliner", action="store_true", help="Print & copy a guest SSH setup one-liner immediately")
-    sp.add_argument("--tailscale", action="store_true", help="Print & copy a guest SSH + Tailscale setup one-liner (for remote/NAT networks)")
-    sp.add_argument("--relay", metavar="VM_IP", help="Print a 1-line Windows Admin PowerShell NAT port-forward command for a VM IP")
-    sp.add_argument("--relay-port", type=int, default=2222, help="Host port for --relay forwarding (default: 2222)")
-    sp.add_argument("--linux", action="store_true", help="Force Linux guest one-liner / bootstrap")
-    sp.add_argument("--windows", action="store_true", help="Force Windows guest one-liner / bootstrap")
-    sp.add_argument("-u", "--user", help="Guest SSH username (default: cyberpatriot / Administrator)")
-    sp.add_argument("-i", "--key", help="SSH private key path")
-    sp.add_argument("--no-connect", action="store_true", help="Set up and sync without opening SSH immediately")
+    sp.add_argument(
+        "ts_action",
+        nargs="?",
+        default="setup",
+        choices=["setup", "install", "login", "up", "status", "logout", "down", "oneliner"],
+        help="Action: setup (default: install + login + sync), install, login/up, status, logout/down, oneliner",
+    )
+    sp.add_argument("--authkey", help="Tailscale auth key for headless/non-interactive login (or set TS_AUTHKEY)")
+    sp.add_argument("--hostname", help="Custom device hostname on your tailnet")
+    sp.add_argument("--ssh", action="store_true", help="Enable Tailscale SSH server (Linux/macOS)")
+    sp.add_argument("--qr", action="store_true", help="Show a QR code for the login link")
+    sp.add_argument("--reauth", action="store_true", help="Force re-authentication even if already logged in")
+    sp.add_argument("--reset", action="store_true", help="Reset non-default Tailscale settings on login")
+    sp.add_argument("--no-sync", action="store_true", help="Skip syncing Tailscale peers into SSH config after login")
+    sp.add_argument("--linux", action="store_true", help="Generate Linux guest one-liner (with `oneliner`)")
+    sp.add_argument("--windows", action="store_true", help="Generate Windows guest one-liner (with `oneliner`)")
 
     return p
 
@@ -5747,6 +9433,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         first_pos_idx = idx
         break
 
+    trailing_cmd: Optional[List[str]] = None
     if not raw_argv:
         raw_argv = ["ssh"]
     elif first_pos_idx is not None and raw_argv[first_pos_idx] not in KNOWN_SUBCOMMANDS:
@@ -5772,9 +9459,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 raw_argv.append("ls")
         elif raw_argv[tun_pos_idx] not in TUNNEL_ACTIONS:
             raw_argv.insert(tun_pos_idx, "local")
+    elif first_pos_idx is not None and raw_argv[first_pos_idx] in ("exec", "run", "bg"):
+        sub_tok = raw_argv[first_pos_idx]
+        if "--" in raw_argv[first_pos_idx + 1:]:
+            dash_idx = raw_argv.index("--", first_pos_idx + 1)
+            trailing_cmd = raw_argv[dash_idx + 1:]
+            raw_argv = raw_argv[:dash_idx]
+        else:
+            if sub_tok in ("exec", "run"):
+                val_flags = {"-u", "--user", "--source", "--timeout", "--cwd", "--env", "--script", "--shell", "--max-output"}
+                bool_flags = {"--stdin", "--json", "--raw", "-h", "--help"}
+                needed_pos = 1
+            else:
+                val_flags = {"--job", "--cwd", "--lines"}
+                bool_flags = {"--json", "-h", "--help"}
+                needed_pos = 2
+            pos_seen = 0
+            skip_val = False
+            for tidx in range(first_pos_idx + 1, len(raw_argv)):
+                tok = raw_argv[tidx]
+                if skip_val:
+                    skip_val = False
+                    continue
+                if tok in val_flags:
+                    skip_val = True
+                    continue
+                if tok in bool_flags or any(tok.startswith(f + "=") for f in val_flags):
+                    continue
+                if tok.startswith("-") and pos_seen < needed_pos:
+                    continue
+                pos_seen += 1
+                if pos_seen > needed_pos:
+                    trailing_cmd = raw_argv[tidx:]
+                    raw_argv = raw_argv[:tidx]
+                    break
 
     parser = build_parser()
     args = parser.parse_args(raw_argv)
+    if trailing_cmd is not None and hasattr(args, "command"):
+        args.command = trailing_cmd
     cfg = load_config()
     if args.provider:
         cfg["provider"] = args.provider
@@ -5785,8 +9508,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return cmd_init(args, cfg)
         if sub == "path":
             return cmd_path(args, cfg)
-        if sub in ("cyberpatriot", "cpat", "cpvm"):
-            return cmd_cyberpatriot(args, cfg)
+        if sub in ("tailscale", "ts"):
+            return cmd_tailscale(args, cfg)
         if sub in ("ls", "list"):
             return cmd_list(args, cfg)
         if sub in ("sync", "discover"):
@@ -5818,6 +9541,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return cmd_connect(args, cfg)
         if sub in ("exec", "run"):
             return cmd_exec(args, cfg)
+        if sub == "inspect":
+            return cmd_inspect(args, cfg)
+        if sub == "read":
+            return cmd_read(args, cfg)
+        if sub == "write":
+            return cmd_write(args, cfg)
+        if sub == "edit":
+            return cmd_edit(args, cfg)
+        if sub == "bg":
+            return cmd_bg(args, cfg)
+        if sub == "mcp":
+            return cmd_mcp(args, cfg)
+        if sub == "agent":
+            return cmd_agent(args, cfg)
         if sub in ("push", "cp"):
             return cmd_push(args, cfg)
         if sub == "pull":

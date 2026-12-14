@@ -2,6 +2,7 @@
 
 A single-file, **zero-dependency** SSH CLI for macOS, Linux, and Windows that fixes the everyday SSH annoyances everyone actually runs into:
 
+- **AI Agents & Built-In MCP Server (`vmssh agent setup`, `vmssh mcp`)** — Connect **Claude Code, Claude Desktop, Cursor, Windsurf, VS Code, OpenAI Codex, Gemini CLI, and Antigravity** to your VMs in one command with a zero-dependency MCP server (20 tools: `vm_inspect`, `vm_exec`, `vm_read_file`, `vm_edit_file`, `vm_write_file`, `vm_list_dir`, `vm_grep`, `vm_bg_*`, `vm_tunnel_*`, `vm_power` snapshots, `vm_fix`), host allowlist scoping (`--hosts`), read-only mode, portable Agent Skill, and audit logging.
 - **Diagnose & auto-fix broken SSH (`vmssh fix <host> --fix`)** — Runs DNS, TCP/banner, `ssh -G`, and `ssh -vvv` trace analysis to tell you in plain English *why* SSH failed (`Permission denied`, `REMOTE HOST IDENTIFICATION HAS CHANGED`, `Too many authentication failures`, `Bad permissions`, OpenSSH 8.8+ legacy `ssh-rsa` / KEX mismatches, `ProxyJump` failures, `fail2ban` resets) and repairs safe local issues automatically.
 - **Unified host manager & fuzzy picker (`vmssh`, `vmssh add/rm/show/tag/ls`)** — Reads your existing `~/.ssh/config` (with recursive `Include` support), lets you cleanly add/tag/manage hosts in `~/.ssh/config.d/vmssh-hosts.conf` without touching hand-written config, and opens an interactive picker (`fzf` or built-in) with live latency and reachability.
 - **Managed port forwarding & tunnels (`vmssh tunnel`)** — Human-friendly local, remote, and SOCKS5 tunnels (`vmssh tunnel prod-db 15432:5432 -d`) with local port-conflict checks, PID/status tracking, logs, and a background auto-reconnect watchdog.
@@ -40,32 +41,33 @@ If `vmssh` isn't recognized in your current terminal yet, copy-paste one of thes
 
 ---
 
-## CyberPatriot / VMware Quick Start (1 Command)
-> **Full step-by-step CyberPatriot guide (same PC & Mac → Windows VMware NAT):** see **[CYBERPATRIOT.md](./CYBERPATRIOT.md)**
+## Connect AI Agents to Your VMs (1 Command)
+> **Full AI Agent & MCP guide (scoping, safety snapshots, CLI-only agents, audit logs):** see **[AGENTS.md](./AGENTS.md)**
 
-CyberPatriot VMs are often unzipped into `Downloads`/`Desktop` and ship with SSH disabled. Run **one guided command** to find the VM, boot it if stopped, install/enable OpenSSH Server + firewall rules, and connect:
+Let Claude Code, Cursor, Claude Desktop, Windsurf, VS Code, Codex, Gemini CLI, or Antigravity inspect, edit files, run commands, manage background jobs, forward ports, and snapshot your VMs directly:
 
 ```bash
-vmssh cpat
+# Auto-detect installed AI agent clients, wire the built-in MCP server, and install the portable Skill
+vmssh agent setup
+
+# Recommended: scope the agent so it can ONLY touch local VMs or specific @tag groups
+vmssh agent setup --hosts source:vmware --defaults
+vmssh agent setup cursor --hosts @lab
+
+# Check what's wired up, generate a copy-paste VM handoff prompt, or review everything the agent did
+vmssh agent status
+vmssh agent prompt ub22 --task "Harden SSH and verify firewall rules"
+vmssh agent audit
 ```
 
-Useful shortcuts:
+Agents working via CLI (without MCP) also get fast, non-interactive JSON primitives:
 ```bash
-# Point directly at a CyberPatriot folder or .vmx file (saved for future runs)
-vmssh cpat --scan ~/Downloads/CyberPatriot
-vmssh cpat "C:\Users\You\Downloads\Ubuntu22_CP17\Ubuntu22.vmx"
-
-# Fastest fallback when VMware Tools / vmrun isn't working:
-# Generates & copies a 1-line command to paste inside the VM (installs SSH + prints user@ip)
-vmssh cpat --oneliner --linux
-vmssh cpat --oneliner --windows
-
-# Connecting from another computer (e.g. Mac -> Windows PC running VMware NAT):
-# Generates a 1-line Windows Admin PowerShell port-forward command (works on Wi-Fi, no Bridged mode needed!)
-vmssh cpat --relay 192.168.26.139
+vmssh inspect ub22 --json                                                # OS, user, sudo, RAM/disk, tools in 1 call
+vmssh exec ub22 --json --cwd /opt/app -- 'pytest -q'                     # structured stdout/stderr/exit_code/timeout
+vmssh read ub22:/etc/ssh/sshd_config --start 1 --end 80 --json           # line-sliced remote read
+vmssh edit ub22:/etc/app.conf --find 'debug=true' --replace 'debug=false' --json  # safe exact-match edit + diff
+vmssh bg start ub22 --job web -- 'python3 -m http.server 8000'           # detached background jobs inside VMs
 ```
-
-`vmssh cpat` (also `vmssh cyberpatriot`) automatically scans VMware's recent VMs list (`preferences.ini`), `Desktop`, `Downloads`, `Documents\Virtual Machines`, `C:\CyberPatriot`, and `~/CyberPatriot`, and auto-falls back between VMware Workstation Pro (`-T ws`) and Player (`-T player`).
 
 ---
 
@@ -198,6 +200,11 @@ Install `vmssh` on your **host machine** (Windows, Linux, or macOS) to auto-disc
 
 #### Other Local Providers (Docker, VirtualBox, Multipass, UTM, Tailscale)
 ```bash
+# One-command bug-free Tailscale setup: install, start daemon, log in, and sync peers
+vmssh tailscale               # (or `vmssh ts`)
+vmssh tailscale status        # check daemon, IPv4, MagicDNS, and online peers
+vmssh tailscale oneliner --linux   # copy-paste Tailscale setup for a remote VM
+
 # Discover running local VMs & SSH-enabled containers and sync ~/.ssh/config.d/vmssh.conf
 vmssh sync
 vmssh sync --tailscale
@@ -222,11 +229,16 @@ vmssh sync --tailscale
 | `vmssh copy-id <host>` | Cross-platform public key installer (Linux & Windows remotes) |
 | `vmssh key <ls\|gen\|audit>` | List, generate Ed25519 keys, and audit key security/permissions |
 | `vmssh forget <host\|all>` | Clean stale host keys from `~/.ssh/known_hosts` & `known_hosts_vmssh` |
-| `vmssh exec <target> -- <cmd>` | Parallel command execution across hosts, `@tag` groups, `source:<src>`, or `all` |
+| `vmssh exec <target> -- <cmd>` | Parallel command execution across hosts, `@tag` groups, `source:<src>`, or `all` (`--json`, `--raw`, `--cwd`, `--env`, `--script`) |
+| `vmssh inspect <host>` | Single-round-trip OS, distro, user, sudo, hardware, and installed-tools summary (`--json`) |
+| `vmssh read` / `write` / `edit` | Safe remote text file read, write/append, and exact-match edit with unified diff (`<host>:<path>`) |
+| `vmssh bg <start\|status\|logs\|stop>` | Launch and manage detached background commands/servers inside a VM |
+| `vmssh mcp` | Run the built-in zero-dependency MCP stdio server (`--hosts`, `--readonly`, `--audit-log`) |
+| `vmssh agent <setup\|status\|prompt\|skill\|audit\|uninstall>` | 1-command AI agent MCP wiring, portable Skill installer, handoff prompt generator, and audit log viewer |
 | `vmssh push` / `vmssh pull` | Parallel upload / download via `scp` across any host or `@tag` group |
 | `vmssh sync` / `discover` | Auto-discover VMware, Docker, VirtualBox, Multipass, UTM, Tailscale & sync SSH config |
 | `vmssh alias` / `bootstrap` / `power` | Pin VMware aliases, bootstrap SSH on fresh VMs, and control VM power/snapshots |
-| `vmssh cyberpatriot` (`cpat`) | Guided 1-command CyberPatriot VMware wizard (find `.vmx`, boot, enable SSH, connect) |
+| `vmssh tailscale` (`ts`) | Bug-free Tailscale installer, daemon fixer, login helper, peer sync, and guest one-liners |
 | `vmssh path` | Add `vmssh`'s install directory to your shell rc (`~/.zshrc`, `~/.bashrc`, etc.) or Windows User `PATH` |
 
 ---
@@ -241,6 +253,8 @@ vmssh sync --tailscale
   - `VMSSH_PROVIDERS` — Comma-separated discovery providers (default: `vmware,docker,vbox,multipass,utm`; set `none` to disable local discovery, or include `tailscale`)
   - `VMSSH_VMRUN` / `VMSSH_PROVIDER` (`fusion`|`ws`|`player`)
   - `VMSSH_HOME` / `VMSSH_CONFIG_DIR` — Override home/config paths (useful for testing or isolated profiles)
+  - `VMSSH_AGENT_HOSTS` / `VMSSH_AGENT_READONLY=1` / `VMSSH_AGENT_AUDIT_LOG` / `VMSSH_AGENT_NO_AUDIT=1` — Control built-in MCP server host scoping, read-only mode, and audit logging
+  - `VMSSH_NO_MUX=1` — Disable SSH ControlMaster multiplexing for agent commands
   - `VMSSH_NO_PYTHON=1` — Force pure PowerShell 5.1 fallback on Windows
 
 ## License
